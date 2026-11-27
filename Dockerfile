@@ -4,6 +4,10 @@ WORKDIR /app
 COPY app.py .
 COPY data/seed.json ./data/seed.json
 
+# yt-dlp is only used for YouTube imports (title/description/captions).
+# Everything else is still standard library only.
+RUN pip install --no-cache-dir yt-dlp
+
 RUN mkdir -p /data
 
 ENV PORT=8080

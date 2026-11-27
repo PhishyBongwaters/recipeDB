@@ -33,7 +33,10 @@ on the page at once, and "Show US units" switches them back.
 - `/add` — add-recipe form: title, times, serves, oven/pan,
   ingredients (one per line) and steps (one per line). The slug is
   auto-generated from the title unless you enter one. Saving
-  redirects to the new recipe's page.
+  redirects to the new recipe's page. The same page has an Import
+  box: paste a recipe page URL or a YouTube link and it fills the
+  form for you to check and save (see Importing below).
+- `/import?url=...` — import a recipe from a URL into the add form
 - `/recipes/easy-meatloaf` — one recipe
 - `/api/recipes` — all recipes as JSON (also accepts `?q=`)
 - `/api/recipes/easy-meatloaf` — one recipe as JSON
@@ -63,6 +66,24 @@ holds only the SQLite database (`recipes.db`), not the seed file.
 Use the `/add` form in the running app, or add an entry to
 `data/seed.json` before first run. Form-added recipes live in the
 volume only; seed entries are the ones shared in the repo.
+
+## Importing
+
+Paste a URL into the Import box on `/add`. The form is filled in
+for you — check it, fix anything, then save. Nothing is saved
+until you press Save.
+
+- **Recipe pages:** the page is fetched and its schema.org Recipe
+  JSON-LD block is read (title, ingredients, steps, times, serves).
+  The fetch uses a plain curl-style user agent: browser user agents
+  get Cloudflare-blocked on some recipe sites. Pages without recipe
+  details fail with a plain error instead of guessing.
+- **YouTube:** title, description and English captions come from
+  yt-dlp. Ingredients usually come from the description's
+  Ingredients section, steps from a Method/Instructions section
+  there, or as a draft picked out of the transcript (sentences with
+  a cooking verb). A proper transcript-to-recipe parse needs the
+  Ollama step — see `parse_steps_with_llm` in `app.py`.
 
 ## Recipes in the seed
 

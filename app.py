@@ -41,10 +41,15 @@ import json
 import os
 import re
 import sqlite3
+import subprocess
 import sys
+import tempfile
+from glob import glob
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, unquote, urlparse
+from urllib.request import Request, urlopen
 
 BASE = Path(__file__).resolve().parent
 DB_PATH = Path(os.environ.get("RECIPEDB_PATH", "/data/recipes.db"))
@@ -247,6 +252,414 @@ def insert_recipe(conn, recipe, ingredients, steps):
         )
     conn.commit()
     return recipe_id
+
+
+# --- Import from URL / YouTube ---
+# The /import route fills the manual add form from a source, so the
+# user always reviews before saving. Two sources:
+#   * Recipe pages: fetch the HTML (plain curl-style UA — browser UAs
+#     get Cloudflare-blocked on some recipe sites, verified 2026-11-27)
+#     and read the schema.org Recipe JSON-LD block most recipe blogs
+#     publish. Deterministic, no model needed.
+#   * YouTube: yt-dlp for the title/description/captions. Ingredients
+#     usually live in the video description; steps come from a
+#     "Method"/"Instructions" section there, or as a draft picked out
+#     of the transcript. Structuring a transcript properly is the
+#     Ollama step (GPU driver still pending) — see parse_steps_with_llm.
+
+FETCH_TIMEOUT = 20
+FETCH_MAX_BYTES = 2_000_000
+FETCH_UA = "curl/8.5.0"
+
+
+class ImportFailed(Exception):
+    pass
+
+
+def fetch_url(url):
+    """Fetch a page. Returns (final_url, html_text)."""
+    req = Request(
+        url,
+        headers={
+            "User-Agent": FETCH_UA,
+            "Accept": "text/html,application/xhtml+xml,*/*;q=0.8",
+            "Accept-Language": "en-US,en;q=0.5",
+        },
+    )
+    try:
+        with urlopen(req, timeout=FETCH_TIMEOUT) as resp:
+            if resp.status != 200:
+                raise ImportFailed(f"That page answered HTTP {resp.status}.")
+            raw = resp.read(FETCH_MAX_BYTES + 1)
+            if len(raw) > FETCH_MAX_BYTES:
+                raise ImportFailed("That page is too large to import.")
+            final = resp.geturl()
+    except HTTPError as e:
+        raise ImportFailed(f"That page answered HTTP {e.code}.")
+    except URLError as e:
+        raise ImportFailed(f"Could not fetch that page ({e.reason}).")
+    except TimeoutError:
+        raise ImportFailed("That page took too long to answer.")
+    return final, raw.decode("utf-8", "replace")
+
+
+def extract_json_ld(html_text):
+    """First schema.org Recipe block in the page, or None."""
+    for m in re.finditer(
+        r'<script[^>]+type=["\']application/ld\+json["\'][^>]*>(.*?)</script>',
+        html_text,
+        re.DOTALL | re.IGNORECASE,
+    ):
+        try:
+            data = json.loads(m.group(1).strip())
+        except (ValueError, TypeError):
+            continue
+        found = _find_recipe(data)
+        if found is not None:
+            return found
+    return None
+
+
+def _find_recipe(data):
+    if isinstance(data, dict):
+        t = data.get("@type")
+        types = t if isinstance(t, list) else [t]
+        if "Recipe" in types:
+            return data
+        graph = data.get("@graph")
+        if isinstance(graph, list):
+            for item in graph:
+                found = _find_recipe(item)
+                if found is not None:
+                    return found
+    elif isinstance(data, list):
+        for item in data:
+            found = _find_recipe(item)
+            if found is not None:
+                return found
+    return None
+
+
+def parse_iso8601_minutes(value):
+    """'PT1H30M' -> 90, 'PT25M' -> 25, anything else -> None."""
+    if not isinstance(value, str):
+        return None
+    m = re.match(r"^PT(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?$", value.strip())
+    if not m or not any(m.groups()):
+        return None
+    hours = int(m.group(1) or 0)
+    minutes = int(m.group(2) or 0)
+    seconds = int(m.group(3) or 0)
+    return hours * 60 + minutes + (1 if seconds >= 30 else 0)
+
+
+def format_minutes(minutes):
+    if minutes is None:
+        return ""
+    if minutes < 60:
+        return f"{minutes} minutes"
+    hours, mins = divmod(minutes, 60)
+    if mins:
+        return f"{hours} hour{'s' if hours != 1 else ''} {mins} minutes"
+    return f"{hours} hour{'s' if hours != 1 else ''}"
+
+
+def parse_serves(value):
+    if isinstance(value, int):
+        return value
+    if isinstance(value, list) and value:
+        return parse_serves(value[0])
+    if isinstance(value, str):
+        m = re.search(r"\d+", value)
+        if m:
+            return int(m.group(0))
+    return None
+
+
+def _instruction_texts(instructions):
+    """Flatten recipeInstructions (strings, HowToSteps, HowToSections)."""
+    texts = []
+    if isinstance(instructions, str):
+        return [instructions]
+    if not isinstance(instructions, list):
+        return texts
+    for item in instructions:
+        if isinstance(item, str):
+            texts.append(item)
+        elif isinstance(item, dict):
+            if item.get("@type") == "HowToSection":
+                texts.extend(_instruction_texts(item.get("itemListElement", [])))
+            elif item.get("text"):
+                texts.append(item["text"])
+    return [t.strip() for t in texts if t and t.strip()]
+
+
+def recipe_from_json_ld(data, source_url):
+    prep = parse_iso8601_minutes(data.get("prepTime"))
+    cook = parse_iso8601_minutes(data.get("cookTime"))
+    total = parse_iso8601_minutes(data.get("totalTime"))
+    if total is None and (prep is not None or cook is not None):
+        total = (prep or 0) + (cook or 0) or None
+    ingredients = []
+    for item in data.get("recipeIngredient") or []:
+        if isinstance(item, dict):
+            item = item.get("text", "")
+        if isinstance(item, str) and item.strip():
+            ingredients.append(item.strip())
+    return {
+        "title": (data.get("name") or "").strip(),
+        "description": (data.get("description") or "").strip(),
+        "source": source_url,
+        "prep_time": format_minutes(prep),
+        "cook_time": format_minutes(cook),
+        "total_time": format_minutes(total),
+        "serves": parse_serves(data.get("recipeYield")),
+        "ingredients": ingredients,
+        "steps": _instruction_texts(data.get("recipeInstructions")),
+    }
+
+
+def _clean_list_line(line):
+    line = re.sub(r"^(\s*[-•*–—]\s*|\s*\[\s*\]\s*|\s*\d+[.)]\s*)", "", line).strip()
+    return line
+
+
+def sections_from_description(text):
+    """Split a video description into (ingredients, steps) by headings.
+
+    Looks for a heading line naming ingredients, then collects lines
+    until a method/instructions heading (or the end). Same for steps.
+    Returns ([ingredient lines], [step lines]).
+    """
+    ingredients, steps = [], []
+    current = None
+    junk = re.compile(
+        r"subscribe|follow me|patreon|sponsor|link in (the |my |bio)"
+        r"|check out my|watch (more|next)|merch|donate",
+        re.IGNORECASE,
+    )
+    for raw in (text or "").splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        if current is not None and junk.search(line):
+            current = None
+            continue
+        low = line.lower().strip(":#* ")
+        heading = len(line) < 45 and (
+            low in ("ingredients", "ingredient", "ingredients:")
+            or low.startswith("ingredients")
+            or low in ("method", "instructions", "directions", "steps",
+                        "preparation", "how to make", "recipe")
+            or low.startswith(("method", "instruction", "direction"))
+        )
+        if heading:
+            if "ingredient" in low:
+                current = "ingredients"
+            elif low.startswith(("method", "instruction", "direction")) \
+                    or low in ("steps", "preparation", "how to make", "recipe"):
+                current = "steps"
+            else:
+                current = None
+            continue
+        if current == "ingredients":
+            if line.startswith(("http://", "https://", "www.")):
+                continue
+            cleaned = _clean_list_line(line)
+            if cleaned and len(cleaned) <= 120:
+                ingredients.append(cleaned)
+        elif current == "steps":
+            cleaned = _clean_list_line(line)
+            cleaned = re.sub(r"^step\s*\d+\s*[:.-]\s*", "", cleaned, flags=re.I)
+            if cleaned:
+                steps.append(cleaned)
+    return ingredients, steps
+
+
+COOKING_VERBS = {
+    "add", "mix", "stir", "bake", "cook", "chop", "pour", "heat", "fry",
+    "boil", "simmer", "whisk", "fold", "knead", "roll", "slice", "dice",
+    "mince", "grate", "season", "marinate", "roast", "grill", "steam",
+    "blend", "combine", "sprinkle", "spread", "layer", "cover", "remove",
+    "transfer", "serve", "preheat", "grease", "line", "drain", "rinse",
+    "toss", "coat", "brush", "place", "put", "set", "let", "rest",
+}
+
+
+def transcript_candidate_steps(transcript, limit=30):
+    """Draft steps from a transcript: clauses with a cooking verb.
+
+    Best-effort only — auto captions often have no punctuation, so
+    long unpunctuated stretches are split on commas/'then' too. The
+    user reviews the prefilled form before saving, and the Ollama
+    step will replace this with a real parse.
+    """
+    text = re.sub(r"\[[^\]]*\]", " ", transcript or "")
+    text = re.sub(r"\s+", " ", text).strip()
+    pieces = re.split(r"(?<=[.!?])\s+", text)
+    clauses = []
+    for p in pieces:
+        if len(p) <= 300:
+            clauses.append(p)
+        else:
+            for c in re.split(r",\s+|\s+and then\s+|\s+then\s+", p):
+                if c.strip():
+                    clauses.append(c.strip())
+    steps, seen = [], set()
+    for s in clauses:
+        s = s.strip().rstrip(",")
+        words = set(re.findall(r"[a-z]+", s.lower()))
+        if len(s) < 12 or len(s) > 200:
+            continue
+        if not (words & COOKING_VERBS):
+            continue
+        key = s.lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        steps.append(s[0].upper() + s[1:])
+        if len(steps) >= limit:
+            break
+    return steps
+
+
+def parse_steps_with_llm(transcript):
+    """Placeholder for the Ollama step: transcript -> steps.
+
+    Returns None until Ollama is running on 1070-d (needs the GPU
+    driver first). The import page falls back to description sections
+    and transcript draft steps meanwhile.
+    """
+    return None
+
+
+YT_HOSTS = {"www.youtube.com", "youtube.com", "youtu.be", "m.youtube.com",
+            "music.youtube.com"}
+
+
+def _run_yt_dlp(args, timeout=90):
+    try:
+        proc = subprocess.run(
+            ["yt-dlp", "--no-playlist", "--no-warnings"] + args,
+            capture_output=True, text=True, timeout=timeout,
+        )
+    except FileNotFoundError:
+        raise ImportFailed("yt-dlp is not installed in the recipeDB image.")
+    except subprocess.TimeoutExpired:
+        raise ImportFailed("YouTube took too long to answer.")
+    if proc.returncode != 0:
+        detail = (proc.stderr or "").strip().splitlines()
+        raise ImportFailed(
+            "YouTube refused that video"
+            + (f" ({detail[-1][:120]})" if detail else ".")
+        )
+    return proc.stdout
+
+
+def fetch_youtube(url):
+    """(title, description, transcript) for a YouTube URL, via yt-dlp."""
+    info_raw = _run_yt_dlp(["--skip-download", "--dump-json", url])
+    try:
+        info = json.loads(info_raw)
+    except ValueError:
+        raise ImportFailed("YouTube gave an unreadable answer.")
+    title = (info.get("title") or "").strip()
+    description = info.get("description") or ""
+    video_id = info.get("id") or "video"
+    transcript = ""
+    with tempfile.TemporaryDirectory(prefix="yt-") as tmp:
+        out = os.path.join(tmp, f"{video_id}.%(ext)s")
+        _run_yt_dlp([
+            "--skip-download", "--write-subs", "--write-auto-subs",
+            "--sub-lang", "en", "--sub-format", "json3",
+            "-o", out, url,
+        ])
+        for path in glob(os.path.join(tmp, "*.json3")):
+            try:
+                data = json.loads(Path(path).read_text(encoding="utf-8"))
+            except (ValueError, OSError):
+                continue
+            parts = []
+            for event in data.get("events", []):
+                for seg in event.get("segs", []):
+                    piece = (seg.get("utf8") or "").strip()
+                    if piece and (not parts or parts[-1] != piece):
+                        parts.append(piece)
+            transcript = re.sub(r"\s+", " ", " ".join(parts)).strip()
+            if transcript:
+                break
+    return title, description, transcript
+
+
+def import_web(url):
+    final_url, html_text = fetch_url(url)
+    data = extract_json_ld(html_text)
+    if data is None:
+        raise ImportFailed(
+            "No recipe details found on that page — it may not publish "
+            "them, or it blocked the fetch."
+        )
+    recipe = recipe_from_json_ld(data, final_url)
+    if not recipe["title"] or not recipe["ingredients"]:
+        raise ImportFailed(
+            "That page has recipe details but they look empty."
+        )
+    note = (
+        f"Imported from the page: {len(recipe['ingredients'])} ingredients, "
+        f"{len(recipe['steps'])} steps. Check it over, then save."
+    )
+    return recipe, note
+
+
+def import_youtube(url):
+    title, description, transcript = fetch_youtube(url)
+    ingredients, steps = sections_from_description(description)
+    if not steps:
+        steps = parse_steps_with_llm(transcript) or \
+            transcript_candidate_steps(transcript)
+    recipe = {
+        "title": title,
+        "description": "",
+        "source": url,
+        "prep_time": "",
+        "cook_time": "",
+        "total_time": "",
+        "serves": None,
+        "ingredients": ingredients,
+        "steps": steps,
+        "transcript": transcript,
+    }
+    if not title:
+        raise ImportFailed("Could not read that video.")
+    if not ingredients and not steps and not transcript:
+        raise ImportFailed(
+            "Got the video but no description, ingredients or captions "
+            "to work with."
+        )
+    bits = []
+    if ingredients:
+        bits.append(f"{len(ingredients)} ingredients from the description")
+    if steps:
+        bits.append(f"{len(steps)} steps")
+    if transcript:
+        bits.append("transcript shown below for reference")
+    note = (
+        "Imported from YouTube"
+        + (f": {', '.join(bits)}." if bits else ".")
+        + (" No captions found, so steps are thin — check them."
+           if not transcript else "")
+        + " Check it over, then save."
+    )
+    return recipe, note
+
+
+def import_url(url):
+    host = (urlparse(url).hostname or "").lower()
+    if host in YT_HOSTS:
+        return import_youtube(url)
+    if not host:
+        raise ImportFailed("That does not look like a URL.")
+    return import_web(url)
 
 
 # --- Measurement conversion (issue #2) ---
@@ -702,6 +1115,19 @@ ADD_FIELDS = [
 ]
 
 
+def import_box_html():
+    return (
+        "<form class='search' method='get' action='/import'>"
+        "<input type='url' name='url' required"
+        " placeholder='Paste a recipe URL or YouTube link…'>"
+        "<button type='submit'>Import</button></form>"
+        "<p class='meta'>Import reads the page's recipe "
+        "details (or a YouTube video's description and "
+        "captions) and fills the form below — check it, then "
+        "save. Manual entry still works as before.</p>"
+    )
+
+
 def add_form(values=None, error=None):
     values = values or {}
     parts = []
@@ -754,7 +1180,67 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/health":
                 self.send_json({"status": "ok"})
             elif path == "/add":
-                self.send_html(page("Add recipe", add_form()))
+                self.send_html(page("Add recipe", import_box_html() + add_form()))
+            elif path == "/import":
+                url = (query.get("url", [""])[0] or "").strip()
+                if not url:
+                    self.send_html(
+                        page(
+                            "Add recipe",
+                            import_box_html()
+                            + add_form(error="Paste a URL first."),
+                        )
+                    )
+                else:
+                    try:
+                        recipe, note = import_url(url)
+                    except ImportFailed as e:
+                        self.send_html(
+                            page(
+                                "Add recipe",
+                                import_box_html() + add_form(error=str(e)),
+                            )
+                        )
+                    else:
+                        values = {
+                            "title": recipe["title"],
+                            "slug": "",
+                            "description": recipe["description"],
+                            "source": recipe["source"],
+                            "submitted_by": "",
+                            "prep_time": recipe["prep_time"],
+                            "cook_time": recipe["cook_time"],
+                            "total_time": recipe["total_time"],
+                            "serves": str(recipe["serves"])
+                            if recipe["serves"] else "",
+                            "oven_temperature": "",
+                            "pan": "",
+                            "done_temperature": "",
+                            "storage": "",
+                            "ingredients": "\n".join(recipe["ingredients"]),
+                            "steps": "\n".join(recipe["steps"]),
+                        }
+                        transcript = recipe.get("transcript") or ""
+                        transcript_html = ""
+                        if transcript:
+                            shown = transcript[:6000]
+                            if len(transcript) > 6000:
+                                shown += "…"
+                            transcript_html = (
+                                "<details><summary>Video transcript "
+                                f"({len(transcript)} chars) — for reference "
+                                "while you fill in the steps</summary>"
+                                f"<p>{html.escape(shown)}</p></details>"
+                            )
+                        self.send_html(
+                            page(
+                                "Add recipe",
+                                import_box_html()
+                                + f"<p>{html.escape(note)}</p>"
+                                + transcript_html
+                                + add_form(values),
+                            )
+                        )
             elif path == "/":
                 recipes = list_recipes(conn, q or None)
                 search = (
