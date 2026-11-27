@@ -25,8 +25,11 @@ default arrangement.
 
 Tap any measurement in the ingredients to convert it (cups ↔ tbsp ↔
 tsp ↔ ml ↔ fl oz ↔ L, pounds ↔ oz ↔ g ↔ kg); hover over it to see
-all equivalents. The "Show metric" button converts every ingredient
-on the page at once, and "Show US units" switches them back.
+all equivalents. Drink measures work too (cl, shot, jigger, pony,
+dash, drop, splash), and a bare "oz" of a liquid — "2 oz gin" — reads
+as fluid ounces, while "8 oz chicken" still reads as weight. The
+"Show metric" button converts every ingredient on the page at once,
+and "Show US units" switches them back.
 
 - `/` — recipe list, with a search box (searches title, description
   and ingredients; also `/?q=beef`)

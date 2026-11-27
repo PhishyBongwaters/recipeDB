@@ -21,7 +21,9 @@ Routes:
                             Steps, Details); layout is saved per recipe
                             in the browser, with a Reset layout button.
                             Tap a measurement to convert it (cup/tbsp/
-                            tsp/ml/fl oz/L, lb/oz/g/kg); hover shows all
+                            tsp/ml/fl oz/L, lb/oz/g/kg; drinks too: cl,
+                            shot, jigger, pony, dash — and bare "oz" of a
+                            liquid reads as fl oz); hover shows all
                             equivalents. "Show metric" converts them all.
   GET /recipes/<slug>/delete confirm deleting a recipe (HTML)
   POST /recipes/<slug>/delete delete it, redirect to the list. A deleted
@@ -896,6 +898,25 @@ for _alias, _fam, _canon, _factor in [
     ("fl oz", "volume", "fl oz", 29.5735295625),
     ("fluid ounce", "volume", "fl oz", 29.5735295625),
     ("fluid ounces", "volume", "fl oz", 29.5735295625),
+    # Drink units: cl is the standard cocktail unit; a shot/jigger is
+    # 1.5 fl oz, a pony 1 fl oz, a dash ~1/8 tsp, a splash ~1 tsp.
+    ("cl", "volume", "cl", 10.0),
+    ("centiliter", "volume", "cl", 10.0),
+    ("centiliters", "volume", "cl", 10.0),
+    ("centilitre", "volume", "cl", 10.0),
+    ("centilitres", "volume", "cl", 10.0),
+    ("shot", "volume", "shot", 44.36029434375),
+    ("shots", "volume", "shot", 44.36029434375),
+    ("jigger", "volume", "jigger", 44.36029434375),
+    ("jiggers", "volume", "jigger", 44.36029434375),
+    ("pony", "volume", "pony", 29.5735295625),
+    ("ponies", "volume", "pony", 29.5735295625),
+    ("dash", "volume", "dash", 0.61611519921875),
+    ("dashes", "volume", "dash", 0.61611519921875),
+    ("drop", "volume", "drop", 0.05),
+    ("drops", "volume", "drop", 0.05),
+    ("splash", "volume", "splash", 4.92892159375),
+    ("splashes", "volume", "splash", 4.92892159375),
     ("pint", "volume", "pint", 473.176473),
     ("pints", "volume", "pint", 473.176473),
     ("quart", "volume", "quart", 946.352946),
@@ -936,6 +957,31 @@ CYCLE_UNITS = {
 }
 
 
+# Bare "oz" is weight in food ("8 oz chicken") but fluid in drinks
+# ("2 oz gin"). When the ingredient names a liquid, read oz as fl oz.
+LIQUID_WORDS = {
+    "gin", "vodka", "rum", "tequila", "whiskey", "whisky", "bourbon",
+    "scotch", "brandy", "cognac", "vermouth", "liqueur", "campari",
+    "aperol", "cointreau", "curacao", "chartreuse", "absinthe", "mezcal",
+    "pisco", "sake", "wine", "champagne", "prosecco", "beer", "cider",
+    "juice", "syrup", "soda", "tonic", "water", "milk", "cream", "coffee",
+    "espresso", "lemonade", "cola", "ale", "sherry", "port", "amaro",
+    "bitters", "stock", "broth", "oil", "vinegar",
+}
+# ...except these are weighed, not poured ("8 oz cream cheese").
+SOLID_VETO_WORDS = {"cheese", "ice"}
+
+
+def _maybe_fluid_oz(fam, canon, rest):
+    """Remap a bare-oz measurement to fl oz when the ingredient is a liquid."""
+    if canon != "oz":
+        return fam, canon
+    words = set(re.findall(r"[a-z]+", rest.lower()))
+    if words & LIQUID_WORDS and not (words & SOLID_VETO_WORDS):
+        return "volume", "fl oz"
+    return fam, canon
+
+
 def unit_display(unit, amount):
     if unit == "cup":
         return "cup" if amount == 1 else "cups"
@@ -943,6 +989,18 @@ def unit_display(unit, amount):
         return "pint" if amount == 1 else "pints"
     if unit == "quart":
         return "quart" if amount == 1 else "quarts"
+    if unit == "shot":
+        return "shot" if amount == 1 else "shots"
+    if unit == "dash":
+        return "dash" if amount == 1 else "dashes"
+    if unit == "jigger":
+        return "jigger" if amount == 1 else "jiggers"
+    if unit == "pony":
+        return "pony" if amount == 1 else "ponies"
+    if unit == "drop":
+        return "drop" if amount == 1 else "drops"
+    if unit == "splash":
+        return "splash" if amount == 1 else "splashes"
     return unit
 
 
@@ -1024,6 +1082,7 @@ def parse_measure(text):
         unit = _match_unit(m.group(3))
         if unit:
             fam, canon, rest = unit
+            fam, canon = _maybe_fluid_oz(fam, canon, rest)
             return {
                 "low": float(m.group(1)),
                 "high": float(m.group(2)),
@@ -1040,6 +1099,7 @@ def parse_measure(text):
     if not unit:
         return None
     fam, canon, rest = unit
+    fam, canon = _maybe_fluid_oz(fam, canon, rest)
     return {"amount": value, "unit": canon, "family": fam, "rest": rest}
 
 
@@ -1055,13 +1115,13 @@ def conversions_tooltip(m):
             continue
         if "amount" in m:
             v = convert_amount(m["amount"], m["unit"], unit)
-            if v < 0.005:
+            if fmt_amount(v, unit) == "0":
                 continue
             parts.append(f"{fmt_amount(v, unit)} {unit_display(unit, v)}")
         else:
             lo = convert_amount(m["low"], m["unit"], unit)
             hi = convert_amount(m["high"], m["unit"], unit)
-            if hi < 0.005:
+            if fmt_amount(hi, unit) == "0":
                 continue
             parts.append(
                 f"{fmt_amount(lo, unit)}–{fmt_amount(hi, unit)} "
@@ -1183,7 +1243,10 @@ def page(title, body):
         "<script>(function(){"
         "var CONV={volume:{tsp:4.92892159375,tbsp:14.78676478125,"
         "cup:236.5882365,'fl oz':29.5735295625,pint:473.176473,"
-        "quart:946.352946,L:1000,ml:1,gal:3785.411784},"
+        "quart:946.352946,L:1000,ml:1,gal:3785.411784,"
+        "cl:10,shot:44.36029434375,jigger:44.36029434375,"
+        "pony:29.5735295625,dash:0.61611519921875,drop:0.05,"
+        "splash:4.92892159375},"
         "weight:{g:1,kg:1000,oz:28.349523125,lb:453.59237}};"
         "var CYCLE={volume:['cup','tbsp','tsp','ml','fl oz','L'],"
         "weight:['lb','oz','g','kg']};"
@@ -1207,6 +1270,12 @@ def page(title, body):
         "if(unit==='cup'){return x===1?'cup':'cups';}"
         "if(unit==='pint'){return x===1?'pint':'pints';}"
         "if(unit==='quart'){return x===1?'quart':'quarts';}"
+        "if(unit==='shot'){return x===1?'shot':'shots';}"
+        "if(unit==='dash'){return x===1?'dash':'dashes';}"
+        "if(unit==='jigger'){return x===1?'jigger':'jiggers';}"
+        "if(unit==='pony'){return x===1?'pony':'ponies';}"
+        "if(unit==='drop'){return x===1?'drop':'drops';}"
+        "if(unit==='splash'){return x===1?'splash':'splashes';}"
         "return unit;}"
         "function convert(b,unit){"
         "var fam=b.getAttribute('data-family');"
