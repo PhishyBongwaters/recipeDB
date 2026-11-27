@@ -604,11 +604,15 @@ def ollama_generate(prompt, timeout=240):
     return data.get("response") or None
 
 
-def llm_parse_transcript(transcript):
+def llm_parse_transcript(transcript, on_step=None):
     """Transcript -> {"ingredients": [...], "steps": [...]} via Ollama.
 
     None when Ollama is unreachable or the answer isn't usable JSON —
     the caller falls back to description sections / draft steps.
+    Retries once with the same prompt: the model sometimes returns
+    an unusable answer and the same prompt works on the second try
+    (seen live on the Hodge Podge video — first call unusable, an
+    identical re-run gave 6 ingredients and 18 steps in 8.8s).
     """
     text = (transcript or "").strip()
     if not text:
@@ -624,22 +628,26 @@ def llm_parse_transcript(transcript):
         "Leave a list empty when the transcript has nothing for it.\n\n"
         "Transcript:\n\"\"\"" + text[:10000] + "\"\"\""
     )
-    raw = ollama_generate(prompt)
-    if not raw:
-        return None
-    try:
-        data = json.loads(raw)
-    except ValueError:
-        return None
-    if not isinstance(data, dict):
-        return None
-    ingredients = [str(x).strip() for x in data.get("ingredients") or []
-                   if str(x).strip()]
-    steps = [str(x).strip() for x in data.get("steps") or []
-             if str(x).strip()]
-    if not ingredients and not steps:
-        return None
-    return {"ingredients": ingredients, "steps": steps}
+    for attempt in (1, 2):
+        if attempt == 2:
+            _step(on_step, "The model's first answer wasn't usable — retrying…")
+        raw = ollama_generate(prompt)
+        if not raw:
+            continue
+        try:
+            data = json.loads(raw)
+        except ValueError:
+            continue
+        if not isinstance(data, dict):
+            continue
+        ingredients = [str(x).strip() for x in data.get("ingredients") or []
+                       if str(x).strip()]
+        steps = [str(x).strip() for x in data.get("steps") or []
+                 if str(x).strip()]
+        if not ingredients and not steps:
+            continue
+        return {"ingredients": ingredients, "steps": steps}
+    return None
 
 
 def transcribe_audio(url, timeout=600):
@@ -813,7 +821,7 @@ def import_youtube(url, on_step=None):
     ingredients, steps = sections_from_description(description)
     if transcript:
         _step(on_step, "Structuring with the local model…")
-    llm = llm_parse_transcript(transcript) if transcript else None
+    llm = llm_parse_transcript(transcript, on_step=on_step) if transcript else None
     if llm:
         if not ingredients:
             ingredients = llm["ingredients"]
