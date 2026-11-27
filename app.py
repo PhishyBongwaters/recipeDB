@@ -264,13 +264,26 @@ def insert_recipe(conn, recipe, ingredients, steps):
 #     publish. Deterministic, no model needed.
 #   * YouTube: yt-dlp for the title/description/captions. Ingredients
 #     usually live in the video description; steps come from a
-#     "Method"/"Instructions" section there, or as a draft picked out
-#     of the transcript. Structuring a transcript properly is the
-#     Ollama step (GPU driver still pending) — see parse_steps_with_llm.
+#     "Method"/"Instructions" section there, or the transcript is
+#     structured by the local Ollama model (qwen2.5:3b on 1070-d,
+#     CPU for now — see llm_parse_transcript). When captions are
+#     missing or rate-limited, the audio track is transcribed with
+#     the whisper service instead (see transcribe_audio).
 
 FETCH_TIMEOUT = 20
 FETCH_MAX_BYTES = 2_000_000
 FETCH_UA = "curl/8.5.0"
+
+# Local AI services on 1070-d (the host). The container reaches the
+# host via host.docker.internal (see extra_hosts in
+# docker-compose.yml). Ollama runs CPU-only until the GPU driver
+# lands, then uses the GPU with no reinstall. Models live on
+# /mnt/ssd1, not /.
+OLLAMA_URL = os.environ.get(
+    "OLLAMA_URL", "http://host.docker.internal:11434").rstrip("/")
+OLLAMA_MODEL = os.environ.get("OLLAMA_MODEL", "qwen2.5:3b")
+WHISPER_URL = os.environ.get(
+    "WHISPER_URL", "http://host.docker.internal:8899").rstrip("/")
 
 
 class ImportFailed(Exception):
@@ -524,14 +537,81 @@ def transcript_candidate_steps(transcript, limit=30):
     return steps
 
 
-def parse_steps_with_llm(transcript):
-    """Placeholder for the Ollama step: transcript -> steps.
+def ollama_generate(prompt, timeout=240):
+    """One Ollama /api/generate call with JSON output. None on failure."""
+    body = json.dumps({
+        "model": OLLAMA_MODEL,
+        "prompt": prompt,
+        "format": "json",
+        "stream": False,
+        "options": {"temperature": 0.1, "num_predict": 1500,
+                    "repeat_penalty": 1.1},
+    }).encode()
+    req = Request(OLLAMA_URL + "/api/generate", data=body,
+                  headers={"Content-Type": "application/json"})
+    try:
+        with urlopen(req, timeout=timeout) as r:
+            data = json.loads(r.read().decode("utf-8", "replace"))
+    except (URLError, HTTPError, ValueError, TimeoutError, OSError):
+        return None
+    return data.get("response") or None
 
-    Returns None until Ollama is running on 1070-d (needs the GPU
-    driver first). The import page falls back to description sections
-    and transcript draft steps meanwhile.
+
+def llm_parse_transcript(transcript):
+    """Transcript -> {"ingredients": [...], "steps": [...]} via Ollama.
+
+    None when Ollama is unreachable or the answer isn't usable JSON —
+    the caller falls back to description sections / draft steps.
     """
-    return None
+    text = (transcript or "").strip()
+    if not text:
+        return None
+    prompt = (
+        "You are structuring a cooking video transcript into a recipe.\n"
+        "Return ONLY JSON: {\"ingredients\": [...], \"steps\": [...]}.\n"
+        "Ingredients are short lines with amounts where spoken, e.g. "
+        "\"2 cups flour\". Steps are short imperative sentences in order, "
+        "one action each, no timestamps, no chatter, no intro or outro. "
+        "List each distinct step ONCE, never repeat a step, and close "
+        "the JSON as soon as every step is listed.\n"
+        "Leave a list empty when the transcript has nothing for it.\n\n"
+        "Transcript:\n\"\"\"" + text[:10000] + "\"\"\""
+    )
+    raw = ollama_generate(prompt)
+    if not raw:
+        return None
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        return None
+    if not isinstance(data, dict):
+        return None
+    ingredients = [str(x).strip() for x in data.get("ingredients") or []
+                   if str(x).strip()]
+    steps = [str(x).strip() for x in data.get("steps") or []
+             if str(x).strip()]
+    if not ingredients and not steps:
+        return None
+    return {"ingredients": ingredients, "steps": steps}
+
+
+def transcribe_audio(url, timeout=600):
+    """Transcribe a video's audio track via the whisper service.
+
+    Returns the transcript text, or "" when the service is down or
+    the transcription fails. Used only when captions are missing or
+    rate-limited — captions are free and fast when they work. Audio
+    transcription takes a few minutes on CPU.
+    """
+    body = json.dumps({"url": url}).encode()
+    req = Request(WHISPER_URL + "/transcribe", data=body,
+                  headers={"Content-Type": "application/json"})
+    try:
+        with urlopen(req, timeout=timeout) as r:
+            data = json.loads(r.read().decode("utf-8", "replace"))
+    except (URLError, HTTPError, ValueError, TimeoutError, OSError):
+        return ""
+    return (data.get("transcript") or "").strip()
 
 
 YT_HOSTS = {"www.youtube.com", "youtube.com", "youtu.be", "m.youtube.com",
@@ -581,11 +661,13 @@ def _yt_with_fallback(args, timeout=90):
 
 
 def fetch_youtube(url):
-    """(title, description, transcript, captions) for a YouTube URL.
+    """(title, description, transcript, captions, source) for a URL.
 
     `captions` is "" when a transcript came back, "rate_limited"
     when YouTube 429'd the caption download, or "unavailable" when
-    the video simply has no English captions.
+    the video simply has no English captions. `source` is
+    "captions", "audio" (transcribed by the whisper service when
+    captions failed), or "" when no transcript came back at all.
     """
     info_raw = _yt_with_fallback(["--skip-download", "--dump-json", url])
     try:
@@ -618,7 +700,8 @@ def fetch_youtube(url):
                 err = f"{first} {second}"
                 captions = ("rate_limited" if "429" in err
                             else "unavailable")
-                return title, description, transcript, captions
+                # Fall through: the glob loop finds nothing, and the
+                # whisper fallback below gets its turn.
         for path in glob(os.path.join(tmp, "*.json3")):
             try:
                 data = json.loads(Path(path).read_text(encoding="utf-8"))
@@ -633,9 +716,15 @@ def fetch_youtube(url):
             transcript = re.sub(r"\s+", " ", " ".join(parts)).strip()
             if transcript:
                 break
+    source = "captions" if transcript else ""
     if not transcript:
-        captions = "unavailable"
-    return title, description, transcript, captions
+        if not captions:
+            captions = "unavailable"
+        audio = transcribe_audio(url)
+        if audio:
+            transcript = audio
+            source = "audio"
+    return title, description, transcript, captions, source
 
 
 def import_web(url):
@@ -659,11 +748,16 @@ def import_web(url):
 
 
 def import_youtube(url):
-    title, description, transcript, captions = fetch_youtube(url)
+    title, description, transcript, captions, source = fetch_youtube(url)
     ingredients, steps = sections_from_description(description)
+    llm = llm_parse_transcript(transcript) if transcript else None
+    if llm:
+        if not ingredients:
+            ingredients = llm["ingredients"]
+        if not steps:
+            steps = llm["steps"]
     if not steps:
-        steps = parse_steps_with_llm(transcript) or \
-            transcript_candidate_steps(transcript)
+        steps = transcript_candidate_steps(transcript)
     recipe = {
         "title": title,
         "description": "",
@@ -703,17 +797,24 @@ def import_youtube(url):
         return recipe, note
     bits = []
     if ingredients:
-        bits.append(f"{len(ingredients)} ingredients from the description")
+        bits.append(f"{len(ingredients)} ingredients")
     if steps:
         bits.append(f"{len(steps)} steps")
-    if transcript:
+    if source == "audio":
+        bits.append("transcribed from the audio track")
+    elif transcript:
         bits.append("transcript shown below for reference")
+    if llm:
+        structuring = (" Structured by the local model from the "
+                       "transcript — check it over.")
+    else:
+        structuring = (" The local model couldn't structure this one, "
+                       "so the steps are a rough draft picked from the "
+                       "transcript — check them over.")
     note = (
         "Imported from YouTube"
         + (f": {', '.join(bits)}." if bits else ".")
-        + " The steps are a rough draft picked from the transcript — "
-        "messy, and the AI pass that structures them properly is "
-        "still to come, so check them over."
+        + structuring
         + (" No captions found, so steps are thin."
            if not transcript else "")
         + " Then save."

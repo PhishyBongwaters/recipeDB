@@ -11,6 +11,15 @@ services:
       - PORT=8080
       - RECIPEDB_PATH=/data/recipes.db
       - RECIPEDB_SEED=/app/data/seed.json
+      # Local AI on the host (1070-d): Ollama for structuring
+      # transcripts, whisper service for transcribing audio when
+      # captions fail. Reachable from the container via
+      # host.docker.internal (extra_hosts below).
+      - OLLAMA_URL=http://host.docker.internal:11434
+      - OLLAMA_MODEL=qwen2.5:3b
+      - WHISPER_URL=http://host.docker.internal:8899
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     restart: unless-stopped
 
 volumes:

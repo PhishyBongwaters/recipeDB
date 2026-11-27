@@ -81,12 +81,30 @@ until you press Save.
 - **YouTube:** title, description and English captions come from
   yt-dlp. Ingredients usually come from the description's
   Ingredients section, steps from a Method/Instructions section
-  there, or as a draft picked out of the transcript (sentences with
-  a cooking verb). YouTube rate-limits the default client after a
-  burst of imports — the importer retries once as the android
-  client, which usually still answers. A proper transcript-to-recipe
-  parse needs the Ollama step — see `parse_steps_with_llm` in
-  `app.py`.
+  there. Otherwise the transcript is structured into ingredients
+  and steps by the local Ollama model (`qwen2.5:3b`, see Local AI
+  below), falling back to a rough draft picked out of the transcript
+  when the model is down. When captions are missing or rate-limited,
+  the audio track is transcribed with the whisper service instead —
+  that takes a few minutes on CPU.
+
+## Local AI (1070-d)
+
+YouTube imports use two small services running on the host:
+
+- **Ollama** (`http://1070-d:11434`) — model `qwen2.5:3b`,
+  user-space install in `/home/phishy/ollama`, models in
+  `/mnt/ssd1/ollama-models`. CPU-only until the GPU driver lands,
+  then it uses the GPU with no reinstall.
+- **Whisper** (`http://1070-d:8899`) — `faster-whisper` base model
+  in `/home/phishy/whisper` (venv), transcribes a video's audio
+  track when captions fail.
+
+Both are started by `/home/phishy/start-services.sh` (also in
+`@reboot` cron) and reached from the container as
+`host.docker.internal`. The app talks to them only during an
+import; if either is down, the import degrades gracefully
+(draft steps, no audio fallback) instead of failing.
 
 ## Recipes in the seed
 
