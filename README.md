@@ -82,8 +82,11 @@ until you press Save.
   yt-dlp. Ingredients usually come from the description's
   Ingredients section, steps from a Method/Instructions section
   there, or as a draft picked out of the transcript (sentences with
-  a cooking verb). A proper transcript-to-recipe parse needs the
-  Ollama step — see `parse_steps_with_llm` in `app.py`.
+  a cooking verb). YouTube rate-limits the default client after a
+  burst of imports — the importer retries once as the android
+  client, which usually still answers. A proper transcript-to-recipe
+  parse needs the Ollama step — see `parse_steps_with_llm` in
+  `app.py`.
 
 ## Recipes in the seed
 

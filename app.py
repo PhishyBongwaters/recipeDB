@@ -537,10 +537,19 @@ YT_HOSTS = {"www.youtube.com", "youtube.com", "youtu.be", "m.youtube.com",
             "music.youtube.com"}
 
 
-def _run_yt_dlp(args, timeout=90):
+def _run_yt_dlp(args, timeout=90, client=None):
+    """Run yt-dlp; `client` selects a YouTube player client.
+
+    YouTube rate-limits the default web client after a burst of
+    requests — the android client usually still answers, so callers
+    retry with it (see _yt_with_fallback).
+    """
+    cmd = ["yt-dlp", "--no-playlist", "--no-warnings"]
+    if client:
+        cmd += ["--extractor-args", f"youtube:player_client={client}"]
     try:
         proc = subprocess.run(
-            ["yt-dlp", "--no-playlist", "--no-warnings"] + args,
+            cmd + args,
             capture_output=True, text=True, timeout=timeout,
         )
     except FileNotFoundError:
@@ -556,9 +565,23 @@ def _run_yt_dlp(args, timeout=90):
     return proc.stdout
 
 
+def _yt_with_fallback(args, timeout=90):
+    """One yt-dlp call, retried once as the android client.
+
+    The web client gets rate-limited after a few imports in a row;
+    android usually still answers. A genuine failure (private or
+    missing video) fails on both, and the second error is the one
+    shown.
+    """
+    try:
+        return _run_yt_dlp(args, timeout=timeout)
+    except ImportFailed:
+        return _run_yt_dlp(args, timeout=timeout, client="android")
+
+
 def fetch_youtube(url):
     """(title, description, transcript) for a YouTube URL, via yt-dlp."""
-    info_raw = _run_yt_dlp(["--skip-download", "--dump-json", url])
+    info_raw = _yt_with_fallback(["--skip-download", "--dump-json", url])
     try:
         info = json.loads(info_raw)
     except ValueError:
@@ -569,11 +592,16 @@ def fetch_youtube(url):
     transcript = ""
     with tempfile.TemporaryDirectory(prefix="yt-") as tmp:
         out = os.path.join(tmp, f"{video_id}.%(ext)s")
-        _run_yt_dlp([
-            "--skip-download", "--write-subs", "--write-auto-subs",
-            "--sub-lang", "en", "--sub-format", "json3",
-            "-o", out, url,
-        ])
+        try:
+            _yt_with_fallback([
+                "--skip-download", "--write-subs", "--write-auto-subs",
+                "--sub-lang", "en", "--sub-format", "json3",
+                "-o", out, url,
+            ])
+        except ImportFailed:
+            # Captions unavailable for this video — still return the
+            # title/description; the note tells the user steps are thin.
+            return title, description, transcript
         for path in glob(os.path.join(tmp, "*.json3")):
             try:
                 data = json.loads(Path(path).read_text(encoding="utf-8"))
