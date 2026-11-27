@@ -16,6 +16,12 @@ Routes:
                             description and ingredients
   GET /add                  add-recipe form (HTML)
   POST /add                 save a new recipe, redirect to its page
+  GET /import?url=...       start a background import and show a
+                            progress indicator while it fetches the
+                            page/video, transcribes audio and
+                            structures it — the add form fills in
+                            when the job finishes
+  GET /import/status/<job>  import job progress (JSON)
   GET /recipes/<slug>       one recipe (HTML) — a board of draggable,
                             resizable section cards (Recipe, Ingredients,
                             Steps, Details); layout is saved per recipe
@@ -47,10 +53,12 @@ import html
 import json
 import os
 import re
+import secrets
 import sqlite3
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from glob import glob
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -699,7 +707,7 @@ def _yt_with_fallback(args, timeout=90):
         return _run_yt_dlp(args, timeout=timeout, client="android")
 
 
-def fetch_youtube(url):
+def fetch_youtube(url, on_step=None):
     """(title, description, transcript, captions, source) for a URL.
 
     `captions` is "" when a transcript came back, "rate_limited"
@@ -725,6 +733,7 @@ def fetch_youtube(url):
             "--sub-lang", "en", "--sub-format", "json3",
             "-o", out, url,
         ]
+        _step(on_step, "Getting the captions…")
         try:
             _yt_with_fallback(subs_args)
         except ImportFailed as first:
@@ -732,6 +741,7 @@ def fetch_youtube(url):
             # imports. One retry after a short pause sometimes gets
             # through; if it doesn't, report why instead of failing
             # the whole import.
+            _step(on_step, "Captions rate-limited — retrying in a moment…")
             time.sleep(15)
             try:
                 _run_yt_dlp(subs_args)
@@ -759,6 +769,7 @@ def fetch_youtube(url):
     if not transcript:
         if not captions:
             captions = "unavailable"
+        _step(on_step, "No captions — transcribing the audio, this takes a while…")
         audio = transcribe_audio(url)
         if audio:
             transcript = audio
@@ -766,8 +777,17 @@ def fetch_youtube(url):
     return title, description, transcript, captions, source
 
 
-def import_web(url):
+def _step(on_step, text):
+    # Progress hook for background imports: None when the caller
+    # doesn't care (the import still works synchronously).
+    if on_step:
+        on_step(text)
+
+
+def import_web(url, on_step=None):
+    _step(on_step, "Fetching the page…")
     final_url, html_text = fetch_url(url)
+    _step(on_step, "Reading the recipe details…")
     data = extract_json_ld(html_text)
     if data is None:
         raise ImportFailed(
@@ -786,9 +806,13 @@ def import_web(url):
     return recipe, note
 
 
-def import_youtube(url):
-    title, description, transcript, captions, source = fetch_youtube(url)
+def import_youtube(url, on_step=None):
+    _step(on_step, "Getting the video details…")
+    title, description, transcript, captions, source = fetch_youtube(
+        url, on_step=on_step)
     ingredients, steps = sections_from_description(description)
+    if transcript:
+        _step(on_step, "Structuring with the local model…")
     llm = llm_parse_transcript(transcript) if transcript else None
     if llm:
         if not ingredients:
@@ -861,13 +885,66 @@ def import_youtube(url):
     return recipe, note
 
 
-def import_url(url):
+def import_url(url, on_step=None):
     host = (urlparse(url).hostname or "").lower()
     if host in YT_HOSTS:
-        return import_youtube(url)
+        return import_youtube(url, on_step=on_step)
     if not host:
         raise ImportFailed("That does not look like a URL.")
-    return import_web(url)
+    return import_web(url, on_step=on_step)
+
+
+# --- Background imports with progress ---
+# GET /import used to run the whole import inside the request, so the
+# browser sat with no feedback for minutes (captions retry, whisper
+# transcription, LLM structuring). Now it starts a job in a thread and
+# returns a progress page at once; the page polls /import/status/<job>
+# and fills the add form when the job finishes. Jobs live only in
+# memory — a restart drops them, and the page then says to retry.
+IMPORT_JOBS = {}
+IMPORT_JOBS_LOCK = threading.Lock()
+
+
+def _run_import_job(job_id, url):
+    def on_step(text):
+        with IMPORT_JOBS_LOCK:
+            job = IMPORT_JOBS.get(job_id)
+            if job is not None:
+                job["step"] = text
+
+    try:
+        recipe, note = import_url(url, on_step=on_step)
+    except ImportFailed as e:
+        with IMPORT_JOBS_LOCK:
+            job = IMPORT_JOBS.get(job_id)
+            if job is not None:
+                job.update({"status": "error", "error": str(e)})
+    except Exception as e:  # never leave a job stuck on "running"
+        with IMPORT_JOBS_LOCK:
+            job = IMPORT_JOBS.get(job_id)
+            if job is not None:
+                job.update({"status": "error", "error": f"Import failed: {e}"})
+    else:
+        with IMPORT_JOBS_LOCK:
+            job = IMPORT_JOBS.get(job_id)
+            if job is not None:
+                job.update({"status": "done", "recipe": recipe, "note": note})
+
+
+def start_import_job(url):
+    job_id = secrets.token_hex(8)
+    with IMPORT_JOBS_LOCK:
+        # Keep the table small: drop finished jobs past the last 20.
+        finished = [k for k, j in IMPORT_JOBS.items()
+                    if j["status"] in ("done", "error")]
+        for k in finished[:-19]:
+            del IMPORT_JOBS[k]
+        IMPORT_JOBS[job_id] = {
+            "status": "running", "step": "Starting…", "url": url,
+        }
+    threading.Thread(target=_run_import_job, args=(job_id, url),
+                     daemon=True).start()
+    return job_id
 
 
 # --- Measurement conversion (issue #2) ---
@@ -1201,6 +1278,13 @@ def page(title, body):
         "border:1px solid var(--border)}"
         ".error{background:var(--error-bg);border:1px solid var(--error-border);"
         "border-radius:6px;padding:.75rem 1rem}"
+        ".progress{border:1px solid var(--border);border-radius:6px;"
+        "padding:.75rem 1rem;background:var(--surface)}"
+        ".spinner{display:inline-block;width:.9rem;height:.9rem;"
+        "border:2px solid var(--muted);border-top-color:var(--fg);"
+        "border-radius:50%;animation:spin 1s linear infinite;"
+        "vertical-align:-2px}"
+        "@keyframes spin{to{transform:rotate(360deg)}}"
         ".board{position:relative}"
         ".board-tools{display:flex;justify-content:flex-end;margin-bottom:.5rem}"
         ".node{position:relative;background:var(--surface);"
@@ -1426,6 +1510,65 @@ def add_form(values=None, error=None):
     return "".join(parts)
 
 
+def import_progress_html(job_id):
+    # Progress box + the (disabled) add form + the polling script.
+    # The form stays disabled while the job runs so the import can't
+    # overwrite something the user is typing; the script enables it
+    # and fills it in when the job finishes.
+    script = (
+        "<script>(function(){"
+        "var jobId=" + json.dumps(job_id) + ";"
+        "var box=document.getElementById('import-progress');"
+        "var stepEl=document.getElementById('import-step');"
+        "var elapsedEl=document.getElementById('import-elapsed');"
+        "var fields=document.getElementById('recipe-fields');"
+        "var started=Date.now();"
+        "function esc(s){return String(s==null?'':s)"
+        ".replace(/&/g,'&amp;').replace(/</g,'&lt;')"
+        ".replace(/>/g,'&gt;').replace(/\"/g,'&quot;');}"
+        "function setVal(id,v){var el=document.getElementById(id);"
+        "if(el&&v!==undefined&&v!==null)el.value=v;}"
+        "var timer=setInterval(function(){"
+        "elapsedEl.textContent=' ('+Math.floor((Date.now()-started)/1000)+'s)';"
+        "fetch('/import/status/'+jobId).then(function(r){return r.json();})"
+        ".then(function(job){"
+        "if(job.status==='running'){stepEl.textContent=job.step||'Working…';return;}"
+        "clearInterval(timer);"
+        "fields.removeAttribute('disabled');"
+        "if(job.status==='error'||!job.recipe){"
+        "box.innerHTML=\"<p class='error'>\"+esc(job.error||'Import was interrupted — try again.')+'</p>';"
+        "return;}"
+        "var r=job.recipe;"
+        "setVal('title',r.title);setVal('description',r.description);"
+        "setVal('source',r.source);setVal('prep_time',r.prep_time);"
+        "setVal('cook_time',r.cook_time);setVal('total_time',r.total_time);"
+        "setVal('serves',r.serves);"
+        "document.getElementById('ingredients').value=(r.ingredients||[]).join('\\n');"
+        "document.getElementById('steps').value=(r.steps||[]).join('\\n');"
+        "var out='<p>'+esc(job.note)+'</p>';"
+        "if(r.transcript){var t=r.transcript.slice(0,6000);"
+        "if(r.transcript.length>6000)t+='…';"
+        "out+='<details><summary>Video transcript ('+r.transcript.length"
+        "+' chars) — for reference while you fill in the steps</summary><p>'+esc(t)+'</p></details>';}"
+        "box.innerHTML=out;"
+        "}).catch(function(){clearInterval(timer);"
+        "fields.removeAttribute('disabled');"
+        "box.innerHTML=\"<p class='error'>Lost contact with the import — try again.</p>\";});"
+        "},1000);"
+        "})();</script>"
+    )
+    return (
+        "<div class='progress' id='import-progress'>"
+        "<p><span class='spinner'></span> "
+        "<span id='import-step'>Starting…</span>"
+        "<span id='import-elapsed'></span></p></div>"
+        "<fieldset id='recipe-fields' disabled>"
+        + add_form()
+        + "</fieldset>"
+        + script
+    )
+
+
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):  # keep stdout clean
         pass
@@ -1456,6 +1599,19 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_json({"status": "ok"})
             elif path == "/add":
                 self.send_html(page("Add recipe", import_box_html() + add_form()))
+            elif path.startswith("/import/status/"):
+                job_id = path[len("/import/status/"):]
+                with IMPORT_JOBS_LOCK:
+                    job = IMPORT_JOBS.get(job_id)
+                if job is None:
+                    self.send_json({"error": "unknown import"}, 404)
+                elif job["status"] == "running":
+                    self.send_json({"status": "running", "step": job["step"]})
+                elif job["status"] == "error":
+                    self.send_json({"status": "error", "error": job["error"]})
+                else:
+                    self.send_json({"status": "done", "recipe": job["recipe"],
+                                    "note": job["note"]})
             elif path == "/import":
                 url = (query.get("url", [""])[0] or "").strip()
                 if not url:
@@ -1467,55 +1623,14 @@ class Handler(BaseHTTPRequestHandler):
                         )
                     )
                 else:
-                    try:
-                        recipe, note = import_url(url)
-                    except ImportFailed as e:
-                        self.send_html(
-                            page(
-                                "Add recipe",
-                                import_box_html() + add_form(error=str(e)),
-                            )
+                    job_id = start_import_job(url)
+                    self.send_html(
+                        page(
+                            "Add recipe",
+                            import_box_html()
+                            + import_progress_html(job_id),
                         )
-                    else:
-                        values = {
-                            "title": recipe["title"],
-                            "slug": "",
-                            "description": recipe["description"],
-                            "source": recipe["source"],
-                            "submitted_by": "",
-                            "prep_time": recipe["prep_time"],
-                            "cook_time": recipe["cook_time"],
-                            "total_time": recipe["total_time"],
-                            "serves": str(recipe["serves"])
-                            if recipe["serves"] else "",
-                            "oven_temperature": "",
-                            "pan": "",
-                            "done_temperature": "",
-                            "storage": "",
-                            "ingredients": "\n".join(recipe["ingredients"]),
-                            "steps": "\n".join(recipe["steps"]),
-                        }
-                        transcript = recipe.get("transcript") or ""
-                        transcript_html = ""
-                        if transcript:
-                            shown = transcript[:6000]
-                            if len(transcript) > 6000:
-                                shown += "…"
-                            transcript_html = (
-                                "<details><summary>Video transcript "
-                                f"({len(transcript)} chars) — for reference "
-                                "while you fill in the steps</summary>"
-                                f"<p>{html.escape(shown)}</p></details>"
-                            )
-                        self.send_html(
-                            page(
-                                "Add recipe",
-                                import_box_html()
-                                + f"<p>{html.escape(note)}</p>"
-                                + transcript_html
-                                + add_form(values),
-                            )
-                        )
+                    )
             elif path == "/":
                 recipes = list_recipes(conn, q or None)
                 search = (

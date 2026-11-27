@@ -39,7 +39,11 @@ and "Show US units" switches them back.
   redirects to the new recipe's page. The same page has an Import
   box: paste a recipe page URL or a YouTube link and it fills the
   form for you to check and save (see Importing below).
-- `/import?url=...` — import a recipe from a URL into the add form
+- `/import?url=...` — import a recipe from a URL into the add form.
+  Runs in the background with a progress indicator (fetch →
+  captions/audio → structuring) and an elapsed timer; the form
+  fills in when it finishes. Progress is polled at
+  `/import/status/<job>` (JSON).
 - `/recipes/easy-meatloaf` — one recipe
 - `/api/recipes` — all recipes as JSON (also accepts `?q=`)
 - `/api/recipes/easy-meatloaf` — one recipe as JSON
@@ -85,6 +89,12 @@ Paste a URL into the Import box on `/add`. The form is filled in
 for you — check it, fix anything, then save. Nothing is saved
 until you press Save.
 
+The import runs in the background: the page shows a progress
+indicator with the current step (fetching, captions, transcribing
+audio, structuring) and an elapsed timer, and the form fills in
+when it finishes. The form stays disabled while the import runs
+so it can't overwrite anything you're typing.
+
 - **Recipe pages:** the page is fetched and its schema.org Recipe
   JSON-LD block is read (title, ingredients, steps, times, serves).
   The fetch uses a plain curl-style user agent: browser user agents
@@ -106,8 +116,9 @@ YouTube imports use two small services running on the host:
 
 - **Ollama** (`http://1070-d:11434`) — model `qwen2.5:3b`,
   user-space install in `/home/phishy/ollama`, models in
-  `/mnt/ssd1/ollama-models`. CPU-only until the GPU driver lands,
-  then it uses the GPU with no reinstall.
+  `/mnt/ssd1/ollama-models`. On the GPU since 2026-11-27 (GTX
+  1070, driver 580.105.08): ~424 tok/s prompt eval, ~60 tok/s
+  decode, about 5x the old CPU speed.
 - **Whisper** (`http://1070-d:8899`) — `faster-whisper` base model
   in `/home/phishy/whisper` (venv), transcribes a video's audio
   track when captions fail.
