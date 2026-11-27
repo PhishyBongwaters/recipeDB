@@ -74,6 +74,23 @@ Use the `/add` form in the running app, or add an entry to
 `data/seed.json` before first run. Form-added recipes live in the
 volume only; seed entries are the ones shared in the repo.
 
+## Editing recipes
+
+Every recipe page has an Edit link. It opens the same form, prefilled
+with every field — title, description, source, times, serves, oven,
+pan, done temperature, storage, ingredients, steps — and a "Tried it"
+checkbox. Saving replaces all of it. The slug never changes, so an
+edited title keeps its URL. Ingredient groups (dough / boiling water
+bath / toppings on the bagel) show as `[Part]` header lines in the
+ingredients box and are kept through an edit.
+
+## Tried
+
+A recipe you have made gets a ✓ Tried mark: tick "Tried it" on the
+add or edit form, or hit "Mark as tried" on the recipe page (it flips
+back with "✓ Tried — unmark"). Tried recipes show the mark on the
+list and a chip on the recipe page.
+
 ## Deleting recipes
 
 Every recipe page and list card has a Delete link. It opens a

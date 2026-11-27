@@ -36,6 +36,16 @@ Routes:
                             recipe stays deleted: its slug is remembered
                             and seed() never re-inserts it, and re-adding
                             the same slug clears that record.
+  GET /recipes/<slug>/edit  edit form, prefilled with every field (HTML)
+  POST /recipes/<slug>/edit save the edited recipe, redirect to its page.
+                            The slug never changes, so an edited title
+                            keeps its URL. Ingredient groups round-trip
+                            as [Part] header lines in the textarea.
+  POST /recipes/<slug>/tried flip the recipe's tried flag, redirect
+                            back to the recipe page. Also settable from
+                            the "Tried it" checkbox on the add/edit form;
+                            tried recipes show a ✓ Tried mark on the list
+                            and a chip on the recipe page.
   GET /api/recipes          all recipes (JSON), ?q= filters the same way
   GET /api/recipes/<slug>   one recipe (JSON)
   GET /health               {"status": "ok"}
@@ -87,7 +97,8 @@ CREATE TABLE IF NOT EXISTS recipes (
     oven_temperature TEXT DEFAULT '',
     pan TEXT DEFAULT '',
     done_temperature TEXT DEFAULT '',
-    storage TEXT DEFAULT ''
+    storage TEXT DEFAULT '',
+    tried INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS ingredients (
     id INTEGER PRIMARY KEY,
@@ -185,6 +196,13 @@ def seed(conn):
 def init_db():
     conn = connect()
     conn.executescript(SCHEMA)
+    # Migration: recipes created before the tried flag need the column.
+    cols = [r[1] for r in conn.execute("PRAGMA table_info(recipes)")]
+    if "tried" not in cols:
+        conn.execute(
+            "ALTER TABLE recipes ADD COLUMN tried INTEGER NOT NULL DEFAULT 0"
+        )
+        conn.commit()
     seeded = seed(conn)
     conn.close()
     return seeded
@@ -219,7 +237,7 @@ def list_recipes(conn, q=None):
     if q:
         like = f"%{q}%"
         rows = conn.execute(
-            """SELECT slug, title, total_time, serves FROM recipes
+            """SELECT slug, title, total_time, serves, tried FROM recipes
                WHERE title LIKE ? OR description LIKE ?
                OR EXISTS (SELECT 1 FROM ingredients
                           WHERE ingredients.recipe_id = recipes.id
@@ -229,7 +247,8 @@ def list_recipes(conn, q=None):
         ).fetchall()
     else:
         rows = conn.execute(
-            "SELECT slug, title, total_time, serves FROM recipes ORDER BY title"
+            "SELECT slug, title, total_time, serves, tried FROM recipes"
+            " ORDER BY title"
         ).fetchall()
     return [dict(r) for r in rows]
 
@@ -239,13 +258,13 @@ def slugify(text):
     return slug or "recipe"
 
 
-def insert_recipe(conn, recipe, ingredients, steps):
+def insert_recipe(conn, recipe, ingredients, steps, tried=False):
     cur = conn.execute(
         """INSERT INTO recipes
            (slug, title, description, source, submitted_by, prep_time,
             cook_time, total_time, serves, oven_temperature, pan,
-            done_temperature, storage)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            done_temperature, storage, tried)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
         (
             recipe["slug"],
             recipe["title"],
@@ -260,14 +279,15 @@ def insert_recipe(conn, recipe, ingredients, steps):
             recipe.get("pan", ""),
             recipe.get("done_temperature", ""),
             recipe.get("storage", ""),
+            1 if tried else 0,
         ),
     )
     recipe_id = cur.lastrowid
-    for i, text in enumerate(ingredients):
+    for i, (part, text) in enumerate(ingredients):
         conn.execute(
             "INSERT INTO ingredients (recipe_id, position, part, text)"
             " VALUES (?, ?, ?, ?)",
-            (recipe_id, i, "", text),
+            (recipe_id, i, part, text),
         )
     for i, text in enumerate(steps):
         conn.execute(
@@ -279,6 +299,73 @@ def insert_recipe(conn, recipe, ingredients, steps):
     conn.execute("DELETE FROM deleted WHERE slug = ?", (recipe["slug"],))
     conn.commit()
     return recipe_id
+
+
+def update_recipe(conn, slug, recipe, ingredients, steps, tried):
+    """Replace every field of the recipe at `slug` (slug itself never
+    changes — it is the recipe's identity, so edited titles keep
+    their URL). Ingredients and steps are replaced wholesale, in
+    order. Returns True when a recipe was updated.
+    """
+    row = conn.execute(
+        "SELECT id FROM recipes WHERE slug = ?", (slug,)
+    ).fetchone()
+    if row is None:
+        return False
+    recipe_id = row[0]
+    conn.execute(
+        """UPDATE recipes SET title = ?, description = ?, source = ?,
+           submitted_by = ?, prep_time = ?, cook_time = ?,
+           total_time = ?, serves = ?, oven_temperature = ?, pan = ?,
+           done_temperature = ?, storage = ?, tried = ?
+           WHERE id = ?""",
+        (
+            recipe["title"],
+            recipe.get("description", ""),
+            recipe.get("source", ""),
+            recipe.get("submitted_by", ""),
+            recipe.get("prep_time", ""),
+            recipe.get("cook_time", ""),
+            recipe.get("total_time", ""),
+            recipe.get("serves"),
+            recipe.get("oven_temperature", ""),
+            recipe.get("pan", ""),
+            recipe.get("done_temperature", ""),
+            recipe.get("storage", ""),
+            1 if tried else 0,
+            recipe_id,
+        ),
+    )
+    conn.execute("DELETE FROM ingredients WHERE recipe_id = ?", (recipe_id,))
+    conn.execute("DELETE FROM steps WHERE recipe_id = ?", (recipe_id,))
+    for i, (part, text) in enumerate(ingredients):
+        conn.execute(
+            "INSERT INTO ingredients (recipe_id, position, part, text)"
+            " VALUES (?, ?, ?, ?)",
+            (recipe_id, i, part, text),
+        )
+    for i, text in enumerate(steps):
+        conn.execute(
+            "INSERT INTO steps (recipe_id, position, text) VALUES (?, ?, ?)",
+            (recipe_id, i, text),
+        )
+    conn.commit()
+    return True
+
+
+def toggle_tried(conn, slug):
+    """Flip a recipe's tried flag. Returns the new value (True/False),
+    or None when there is no such recipe.
+    """
+    row = conn.execute(
+        "SELECT tried FROM recipes WHERE slug = ?", (slug,)
+    ).fetchone()
+    if row is None:
+        return None
+    new = 0 if row[0] else 1
+    conn.execute("UPDATE recipes SET tried = ? WHERE slug = ?", (new, slug))
+    conn.commit()
+    return bool(new)
 
 
 def delete_recipe(conn, slug):
@@ -1495,24 +1582,125 @@ def import_box_html():
     )
 
 
-def add_form(values=None, error=None):
+def parse_recipe_form(fields, slug=None):
+    """Shared validation for the add and edit forms.
+
+    `slug` is the existing slug for an edit (the slug never changes);
+    None for an add, where the slug comes from the form or the title.
+    Returns (values, recipe, ingredients, steps, tried, error) —
+    `error` is a message string when the form is invalid, else None.
+    """
+    values = {name: fields.get(name, "") for name, _, _ in ADD_FIELDS}
+    values["ingredients"] = fields.get("ingredients", "")
+    values["steps"] = fields.get("steps", "")
+    title = values["title"].strip()
+    # Ingredient lines are (part, text) pairs. A line like "[Dough]"
+    # starts a new part group — that is how the edit form round-trips
+    # the seed recipes' grouped ingredients instead of flattening them.
+    ingredients = []
+    part = ""
+    for line in values["ingredients"].splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        group = re.fullmatch(r"\[(.+)\]", line)
+        if group:
+            part = group.group(1).strip()
+            continue
+        ingredients.append((part, line))
+    steps = [
+        line.strip() for line in values["steps"].splitlines() if line.strip()
+    ]
+    if slug is None:
+        slug = slugify(values["slug"] or title)
+    serves = None
+    if values["serves"].strip():
+        try:
+            serves = int(values["serves"])
+        except ValueError:
+            return (
+                values, None, ingredients, steps, False,
+                "Serves must be a whole number.",
+            )
+    if not title or not ingredients or not steps:
+        return (
+            values, None, ingredients, steps, False,
+            "Title, at least one ingredient, and at least one step"
+            " are required.",
+        )
+    recipe = {
+        "slug": slug,
+        "title": title,
+        "description": values["description"].strip(),
+        "source": values["source"].strip(),
+        "submitted_by": values["submitted_by"].strip(),
+        "prep_time": values["prep_time"].strip(),
+        "cook_time": values["cook_time"].strip(),
+        "total_time": values["total_time"].strip(),
+        "serves": serves,
+        "oven_temperature": values["oven_temperature"].strip(),
+        "pan": values["pan"].strip(),
+        "done_temperature": values["done_temperature"].strip(),
+        "storage": values["storage"].strip(),
+    }
+    return values, recipe, ingredients, steps, "tried" in fields, None
+
+
+def recipe_form_values(recipe):
+    """Prefill values for the edit form, including [Part] group headers
+    so grouped ingredients round-trip instead of flattening.
+    """
+    lines = []
+    current_part = None
+    for item in recipe["ingredients"]:
+        if item.get("part") and item["part"] != current_part:
+            current_part = item["part"]
+            lines.append(f"[{current_part}]")
+        lines.append(item["text"])
+    return {
+        "title": recipe["title"],
+        "slug": recipe["slug"],
+        "description": recipe["description"],
+        "source": recipe["source"],
+        "submitted_by": recipe["submitted_by"],
+        "prep_time": recipe["prep_time"],
+        "cook_time": recipe["cook_time"],
+        "total_time": recipe["total_time"],
+        "serves": str(recipe["serves"]) if recipe["serves"] else "",
+        "oven_temperature": recipe["oven_temperature"],
+        "pan": recipe["pan"],
+        "done_temperature": recipe["done_temperature"],
+        "storage": recipe["storage"],
+        "ingredients": "\n".join(lines),
+        "steps": "\n".join(recipe["steps"]),
+        "tried": recipe.get("tried"),
+    }
+
+
+def add_form(values=None, error=None, action="/add",
+             submit_label="Save recipe", slug_readonly=False):
     values = values or {}
     parts = []
     if error:
         parts.append(f"<p class='error'>{html.escape(error)}</p>")
-    parts.append("<form method='post' action='/add'>")
+    parts.append(f"<form method='post' action='{html.escape(action, quote=True)}'>")
     for name, label, kind in ADD_FIELDS:
+        if name == "slug" and slug_readonly:
+            label = "Slug (doesn't change — it's the recipe's address)"
+        readonly = " readonly" if name == "slug" and slug_readonly else ""
         parts.append(
             f"<label for='{name}'>{html.escape(label)}</label>"
-            f"<input type='{kind}' id='{name}' name='{name}'"
+            f"<input type='{kind}' id='{name}' name='{name}'{readonly}"
             f" value='{html.escape(values.get(name, ''), quote=True)}'>"
         )
+    checked = " checked" if values.get("tried") else ""
     parts.append(
-        "<label for='ingredients'>Ingredients * — one per line</label>"
+        "<label for='ingredients'>Ingredients * — one per line ([Part] starts a group)</label>"
         f"<textarea id='ingredients' name='ingredients'>{html.escape(values.get('ingredients', ''))}</textarea>"
         "<label for='steps'>Steps * — one per line</label>"
         f"<textarea id='steps' name='steps'>{html.escape(values.get('steps', ''))}</textarea>"
-        "<p><button type='submit'>Save recipe</button></p>"
+        f"<label><input type='checkbox' name='tried'{checked}> Tried it</label>"
+        f"<p><button type='submit'>{html.escape(submit_label)}</button></p>"
         "</form>"
     )
     return "".join(parts)
@@ -1659,7 +1847,8 @@ class Handler(BaseHTTPRequestHandler):
                     f"<div class='card'><h2><a href='/recipes/{html.escape(r['slug'])}'>"
                     f"{html.escape(r['title'])}</a></h2>"
                     f"<p class='meta'>{html.escape(r['total_time'] or '')}"
-                    f" · serves {r['serves']} · "
+                    f" · serves {r['serves']}"
+                    f"{' · ✓ Tried' if r.get('tried') else ''} · "
                     f"<a href='/recipes/{html.escape(r['slug'])}/delete'>Delete</a>"
                     "</p></div>"
                     for r in recipes
@@ -1682,6 +1871,23 @@ class Handler(BaseHTTPRequestHandler):
                     self.send_json({"error": "not found"}, 404)
                 else:
                     self.send_json(recipe)
+            elif path.startswith("/recipes/") and path.endswith("/edit"):
+                slug = unquote(path[len("/recipes/"):-len("/edit")].strip("/"))
+                recipe = get_recipe(conn, slug)
+                if recipe is None:
+                    self.send_html(page("Not found", "<p>No such recipe.</p>"), 404)
+                else:
+                    self.send_html(
+                        page(
+                            f"Edit {recipe['title']}",
+                            add_form(
+                                recipe_form_values(recipe),
+                                action=f"/recipes/{html.escape(slug, quote=True)}/edit",
+                                submit_label="Save changes",
+                                slug_readonly=True,
+                            ),
+                        )
+                    )
             elif path.startswith("/recipes/") and path.endswith("/delete"):
                 slug = unquote(path[len("/recipes/"):-len("/delete")].strip("/"))
                 recipe = get_recipe(conn, slug)
@@ -1733,6 +1939,7 @@ class Handler(BaseHTTPRequestHandler):
                             f"Oven {recipe['oven_temperature']}" if recipe["oven_temperature"] else "",
                             f"Pan {recipe['pan']}" if recipe["pan"] else "",
                             f"Done at {recipe['done_temperature']}" if recipe["done_temperature"] else "",
+                            "✓ Tried" if recipe.get("tried") else "",
                         ]
                         if v
                     )
@@ -1791,7 +1998,14 @@ class Handler(BaseHTTPRequestHandler):
                         "</div>"
                         f"<p><a href='/'>← All recipes</a> · "
                         f"<a href='/recipes/{html.escape(recipe['slug'], quote=True)}"
-                        "/delete'>Delete this recipe</a></p>"
+                        "/edit'>Edit this recipe</a> · "
+                        f"<a href='/recipes/{html.escape(recipe['slug'], quote=True)}"
+                        "/delete'>Delete this recipe</a> · "
+                        "<form method='post' style='display:inline' action='/recipes/"
+                        f"{html.escape(recipe['slug'], quote=True)}/tried'>"
+                        "<button type='submit' class='theme-toggle'>"
+                        f"{'✓ Tried — unmark' if recipe.get('tried') else 'Mark as tried'}"
+                        "</button></form></p>"
                     )
                     self.send_html(page(recipe["title"], body))
             else:
@@ -1816,7 +2030,25 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Location", f"/?deleted={quote(slug)}")
             self.end_headers()
             return
-        if path != "/add":
+        if path.startswith("/recipes/") and path.endswith("/tried"):
+            slug = unquote(path[len("/recipes/"):-len("/tried")].strip("/"))
+            conn = connect()
+            try:
+                new = toggle_tried(conn, slug)
+            finally:
+                conn.close()
+            if new is None:
+                self.send_html(page("Not found", "<p>No such recipe.</p>"), 404)
+                return
+            self.send_response(303)
+            self.send_header("Location", f"/recipes/{slug}")
+            self.end_headers()
+            return
+        # /add and /recipes/<slug>/edit share the form body and validation.
+        edit_slug = None
+        if path.startswith("/recipes/") and path.endswith("/edit"):
+            edit_slug = unquote(path[len("/recipes/"):-len("/edit")].strip("/"))
+        elif path != "/add":
             self.send_html(page("Not found", "<p>No such page.</p>"), 404)
             return
         try:
@@ -1824,72 +2056,73 @@ class Handler(BaseHTTPRequestHandler):
         except ValueError:
             length = 0
         if length <= 0 or length > 200_000:
-            self.send_html(
-                page("Add recipe", add_form(error="Form was empty or too large.")),
-                400,
-            )
+            if edit_slug:
+                conn = connect()
+                try:
+                    recipe = get_recipe(conn, edit_slug)
+                finally:
+                    conn.close()
+                if recipe is None:
+                    self.send_html(page("Not found", "<p>No such recipe.</p>"), 404)
+                    return
+                body = add_form(
+                    recipe_form_values(recipe),
+                    "Form was empty or too large.",
+                    action=f"/recipes/{html.escape(edit_slug, quote=True)}/edit",
+                    submit_label="Save changes",
+                    slug_readonly=True,
+                )
+                title = f"Edit {recipe['title']}"
+            else:
+                body = add_form(error="Form was empty or too large.")
+                title = "Add recipe"
+            self.send_html(page(title, body), 400)
             return
         raw = self.rfile.read(length).decode("utf-8", "replace")
         fields = {k: v[0] for k, v in parse_qs(raw).items()}
-        values = {name: fields.get(name, "") for name, _, _ in ADD_FIELDS}
-        values["ingredients"] = fields.get("ingredients", "")
-        values["steps"] = fields.get("steps", "")
-        title = values["title"].strip()
-        ingredients = [l.strip() for l in values["ingredients"].splitlines() if l.strip()]
-        steps = [l.strip() for l in values["steps"].splitlines() if l.strip()]
-        slug = slugify(values["slug"] or title)
-        serves = None
-        if values["serves"].strip():
-            try:
-                serves = int(values["serves"])
-            except ValueError:
-                serves = None
-                self.send_html(
-                    page("Add recipe", add_form(values, "Serves must be a whole number.")),
-                    400,
+        values, recipe, ingredients, steps, tried, error = parse_recipe_form(
+            fields, slug=edit_slug
+        )
+        if error:
+            if edit_slug:
+                body = add_form(
+                    values, error,
+                    action=f"/recipes/{html.escape(edit_slug, quote=True)}/edit",
+                    submit_label="Save changes",
+                    slug_readonly=True,
                 )
-                return
-        if not title or not ingredients or not steps:
-            self.send_html(
-                page(
-                    "Add recipe",
-                    add_form(values, "Title, at least one ingredient, and at least one step are required."),
-                ),
-                400,
-            )
+                title = "Edit recipe"
+            else:
+                body = add_form(values, error)
+                title = "Add recipe"
+            self.send_html(page(title, body), 400)
             return
-        recipe = {
-            "slug": slug,
-            "title": title,
-            "description": values["description"].strip(),
-            "source": values["source"].strip(),
-            "submitted_by": values["submitted_by"].strip(),
-            "prep_time": values["prep_time"].strip(),
-            "cook_time": values["cook_time"].strip(),
-            "total_time": values["total_time"].strip(),
-            "serves": serves,
-            "oven_temperature": values["oven_temperature"].strip(),
-            "pan": values["pan"].strip(),
-            "done_temperature": values["done_temperature"].strip(),
-            "storage": values["storage"].strip(),
-        }
         conn = connect()
         try:
-            try:
-                insert_recipe(conn, recipe, ingredients, steps)
-            except sqlite3.IntegrityError:
-                self.send_html(
-                    page(
-                        "Add recipe",
-                        add_form(values, f"A recipe with slug “{slug}” already exists — pick a different slug."),
-                    ),
-                    400,
-                )
-                return
+            if edit_slug:
+                ok = update_recipe(conn, edit_slug, recipe, ingredients, steps, tried)
+                if not ok:
+                    self.send_html(page("Not found", "<p>No such recipe.</p>"), 404)
+                    return
+            else:
+                try:
+                    insert_recipe(conn, recipe, ingredients, steps, tried=tried)
+                except sqlite3.IntegrityError:
+                    self.send_html(
+                        page(
+                            "Add recipe",
+                            add_form(
+                                values,
+                                f"A recipe with slug “{recipe['slug']}” already exists — pick a different slug.",
+                            ),
+                        ),
+                        400,
+                    )
+                    return
         finally:
             conn.close()
         self.send_response(303)
-        self.send_header("Location", f"/recipes/{slug}")
+        self.send_header("Location", f"/recipes/{recipe['slug']}")
         self.end_headers()
 
 
