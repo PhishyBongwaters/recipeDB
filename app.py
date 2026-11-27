@@ -23,6 +23,11 @@ Routes:
                             Tap a measurement to convert it (cup/tbsp/
                             tsp/ml/fl oz/L, lb/oz/g/kg); hover shows all
                             equivalents. "Show metric" converts them all.
+  GET /recipes/<slug>/delete confirm deleting a recipe (HTML)
+  POST /recipes/<slug>/delete delete it, redirect to the list. A deleted
+                            recipe stays deleted: its slug is remembered
+                            and seed() never re-inserts it, and re-adding
+                            the same slug clears that record.
   GET /api/recipes          all recipes (JSON), ?q= filters the same way
   GET /api/recipes/<slug>   one recipe (JSON)
   GET /health               {"status": "ok"}
@@ -49,7 +54,7 @@ from glob import glob
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.error import HTTPError, URLError
-from urllib.parse import parse_qs, unquote, urlparse
+from urllib.parse import parse_qs, quote, unquote, urlparse
 from urllib.request import Request, urlopen
 
 BASE = Path(__file__).resolve().parent
@@ -87,6 +92,13 @@ CREATE TABLE IF NOT EXISTS steps (
     position INTEGER NOT NULL,
     text TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS deleted (
+    -- Slugs deleted by the user. seed() never re-inserts these, so a
+    -- deleted seed recipe stays deleted across restarts. Re-adding a
+    -- recipe with the same slug clears its row (see insert_recipe).
+    slug TEXT PRIMARY KEY,
+    deleted_at TEXT DEFAULT (datetime('now'))
+);
 """
 
 
@@ -110,11 +122,12 @@ def seed(conn):
     if isinstance(recipes, dict):
         recipes = recipes.get("recipes", [])
     inserted = 0
+    deleted = {r[0] for r in conn.execute("SELECT slug FROM deleted")}
     for recipe in recipes:
         exists = conn.execute(
             "SELECT 1 FROM recipes WHERE slug = ?", (recipe["slug"],)
         ).fetchone()
-        if exists:
+        if exists or recipe["slug"] in deleted:
             continue
         inserted += 1
         cur = conn.execute(
@@ -251,8 +264,32 @@ def insert_recipe(conn, recipe, ingredients, steps):
             "INSERT INTO steps (recipe_id, position, text) VALUES (?, ?, ?)",
             (recipe_id, i, text),
         )
+    # Re-adding a slug the user deleted before clears the deletion
+    # record, so the seed check does not fight the re-add.
+    conn.execute("DELETE FROM deleted WHERE slug = ?", (recipe["slug"],))
     conn.commit()
     return recipe_id
+
+
+def delete_recipe(conn, slug):
+    """Delete a recipe and remember its slug so seed() never revives it.
+
+    Returns True when a recipe was deleted.
+    """
+    row = conn.execute(
+        "SELECT id FROM recipes WHERE slug = ?", (slug,)
+    ).fetchone()
+    if row is None:
+        return False
+    recipe_id = row[0]
+    conn.execute("DELETE FROM ingredients WHERE recipe_id = ?", (recipe_id,))
+    conn.execute("DELETE FROM steps WHERE recipe_id = ?", (recipe_id,))
+    conn.execute("DELETE FROM recipes WHERE id = ?", (recipe_id,))
+    conn.execute(
+        "INSERT OR REPLACE INTO deleted (slug) VALUES (?)", (slug,)
+    )
+    conn.commit()
+    return True
 
 
 # --- Import from URL / YouTube ---
@@ -1423,11 +1460,16 @@ class Handler(BaseHTTPRequestHandler):
                         f"<p>Results for “{html.escape(q)}” — "
                         f"<a href='/'>clear search</a></p>"
                     )
+                deleted = (query.get("deleted", [""])[0] or "").strip()
+                if deleted:
+                    search += f"<p>Deleted “{html.escape(deleted)}”.</p>"
                 cards = "".join(
                     f"<div class='card'><h2><a href='/recipes/{html.escape(r['slug'])}'>"
                     f"{html.escape(r['title'])}</a></h2>"
                     f"<p class='meta'>{html.escape(r['total_time'] or '')}"
-                    f" · serves {r['serves']}</p></div>"
+                    f" · serves {r['serves']} · "
+                    f"<a href='/recipes/{html.escape(r['slug'])}/delete'>Delete</a>"
+                    "</p></div>"
                     for r in recipes
                 )
                 self.send_html(
@@ -1448,6 +1490,24 @@ class Handler(BaseHTTPRequestHandler):
                     self.send_json({"error": "not found"}, 404)
                 else:
                     self.send_json(recipe)
+            elif path.startswith("/recipes/") and path.endswith("/delete"):
+                slug = unquote(path[len("/recipes/"):-len("/delete")].strip("/"))
+                recipe = get_recipe(conn, slug)
+                if recipe is None:
+                    self.send_html(page("Not found", "<p>No such recipe.</p>"), 404)
+                else:
+                    body = (
+                        f"<p>Delete <strong>{html.escape(recipe['title'])}</strong>?"
+                        " This removes the recipe, its ingredients and its"
+                        " steps permanently. A recipe from the seed file"
+                        " will not come back on restart.</p>"
+                        f"<form method='post' action='/recipes/"
+                        f"{html.escape(slug, quote=True)}/delete'>"
+                        "<button type='submit'>Delete this recipe</button></form>"
+                        f"<p><a href='/recipes/{html.escape(slug, quote=True)}'>"
+                        "Cancel</a></p>"
+                    )
+                    self.send_html(page("Delete recipe", body))
             elif path.startswith("/recipes/"):
                 recipe = get_recipe(conn, unquote(path[len("/recipes/"):]))
                 if recipe is None:
@@ -1537,7 +1597,9 @@ class Handler(BaseHTTPRequestHandler):
                         "<div class='resize-handle'></div></div>"
                         f"{details_node}"
                         "</div>"
-                        f"<p><a href='/'>← All recipes</a></p>"
+                        f"<p><a href='/'>← All recipes</a> · "
+                        f"<a href='/recipes/{html.escape(recipe['slug'], quote=True)}"
+                        "/delete'>Delete this recipe</a></p>"
                     )
                     self.send_html(page(recipe["title"], body))
             else:
@@ -1548,6 +1610,20 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         parsed = urlparse(self.path)
         path = parsed.path.rstrip("/") or "/"
+        if path.startswith("/recipes/") and path.endswith("/delete"):
+            slug = unquote(path[len("/recipes/"):-len("/delete")].strip("/"))
+            conn = connect()
+            try:
+                ok = delete_recipe(conn, slug)
+            finally:
+                conn.close()
+            if not ok:
+                self.send_html(page("Not found", "<p>No such recipe.</p>"), 404)
+                return
+            self.send_response(303)
+            self.send_header("Location", f"/?deleted={quote(slug)}")
+            self.end_headers()
+            return
         if path != "/add":
             self.send_html(page("Not found", "<p>No such page.</p>"), 404)
             return

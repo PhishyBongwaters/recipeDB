@@ -67,6 +67,15 @@ Use the `/add` form in the running app, or add an entry to
 `data/seed.json` before first run. Form-added recipes live in the
 volume only; seed entries are the ones shared in the repo.
 
+## Deleting recipes
+
+Every recipe page and list card has a Delete link. It opens a
+confirmation page — deleting removes the recipe, its ingredients
+and its steps. A deleted recipe stays deleted: its slug is
+remembered in the database, so a seed recipe will not come back
+on the next restart. Adding a recipe with the same slug again
+clears that record.
+
 ## Importing
 
 Paste a URL into the Import box on `/add`. The form is filled in
