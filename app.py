@@ -44,6 +44,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import time
 from glob import glob
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -580,7 +581,12 @@ def _yt_with_fallback(args, timeout=90):
 
 
 def fetch_youtube(url):
-    """(title, description, transcript) for a YouTube URL, via yt-dlp."""
+    """(title, description, transcript, captions) for a YouTube URL.
+
+    `captions` is "" when a transcript came back, "rate_limited"
+    when YouTube 429'd the caption download, or "unavailable" when
+    the video simply has no English captions.
+    """
     info_raw = _yt_with_fallback(["--skip-download", "--dump-json", url])
     try:
         info = json.loads(info_raw)
@@ -590,18 +596,29 @@ def fetch_youtube(url):
     description = info.get("description") or ""
     video_id = info.get("id") or "video"
     transcript = ""
+    captions = ""
     with tempfile.TemporaryDirectory(prefix="yt-") as tmp:
         out = os.path.join(tmp, f"{video_id}.%(ext)s")
+        subs_args = [
+            "--skip-download", "--write-subs", "--write-auto-subs",
+            "--sub-lang", "en", "--sub-format", "json3",
+            "-o", out, url,
+        ]
         try:
-            _yt_with_fallback([
-                "--skip-download", "--write-subs", "--write-auto-subs",
-                "--sub-lang", "en", "--sub-format", "json3",
-                "-o", out, url,
-            ])
-        except ImportFailed:
-            # Captions unavailable for this video — still return the
-            # title/description; the note tells the user steps are thin.
-            return title, description, transcript
+            _yt_with_fallback(subs_args)
+        except ImportFailed as first:
+            # YouTube 429s the caption endpoint after a burst of
+            # imports. One retry after a short pause sometimes gets
+            # through; if it doesn't, report why instead of failing
+            # the whole import.
+            time.sleep(15)
+            try:
+                _run_yt_dlp(subs_args)
+            except ImportFailed as second:
+                err = f"{first} {second}"
+                captions = ("rate_limited" if "429" in err
+                            else "unavailable")
+                return title, description, transcript, captions
         for path in glob(os.path.join(tmp, "*.json3")):
             try:
                 data = json.loads(Path(path).read_text(encoding="utf-8"))
@@ -616,7 +633,9 @@ def fetch_youtube(url):
             transcript = re.sub(r"\s+", " ", " ".join(parts)).strip()
             if transcript:
                 break
-    return title, description, transcript
+    if not transcript:
+        captions = "unavailable"
+    return title, description, transcript, captions
 
 
 def import_web(url):
@@ -640,7 +659,7 @@ def import_web(url):
 
 
 def import_youtube(url):
-    title, description, transcript = fetch_youtube(url)
+    title, description, transcript, captions = fetch_youtube(url)
     ingredients, steps = sections_from_description(description)
     if not steps:
         steps = parse_steps_with_llm(transcript) or \
@@ -660,10 +679,28 @@ def import_youtube(url):
     if not title:
         raise ImportFailed("Could not read that video.")
     if not ingredients and not steps and not transcript:
-        raise ImportFailed(
-            "Got the video but no description, ingredients or captions "
-            "to work with."
+        # We got the video but nothing usable came back — keep the
+        # title and source prefilled instead of throwing them away,
+        # and say plainly what was missing.
+        reasons = []
+        if description.strip():
+            reasons.append(
+                "the description has no ingredient or method list"
+            )
+        else:
+            reasons.append("the video has no description")
+        if captions == "rate_limited":
+            reasons.append(
+                "YouTube wouldn't give us the captions right now "
+                "(rate-limited) — try the import again in a bit"
+            )
+        elif captions == "unavailable":
+            reasons.append("the video has no English captions")
+        note = (
+            f"Got the video, but {'; '.join(reasons)}. The title is "
+            "filled in — add the rest by hand."
         )
+        return recipe, note
     bits = []
     if ingredients:
         bits.append(f"{len(ingredients)} ingredients from the description")
@@ -674,9 +711,12 @@ def import_youtube(url):
     note = (
         "Imported from YouTube"
         + (f": {', '.join(bits)}." if bits else ".")
-        + (" No captions found, so steps are thin — check them."
+        + " The steps are a rough draft picked from the transcript — "
+        "messy, and the AI pass that structures them properly is "
+        "still to come, so check them over."
+        + (" No captions found, so steps are thin."
            if not transcript else "")
-        + " Check it over, then save."
+        + " Then save."
     )
     return recipe, note
 
