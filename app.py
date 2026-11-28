@@ -13,7 +13,10 @@ by the Dockerfile). /data holds only the SQLite database, recipes.db.
 
 Routes:
   GET /                     recipe list (HTML), ?q= searches title,
-                            description and ingredients
+                            description and ingredients; ?tag= filters
+                            by tag (food, drink, sauce…). Tags are set
+                            on the add/edit form, comma-separated, and
+                            shown on list cards and recipe pages.
   GET /add                  add-recipe form (HTML)
   POST /add                 save a new recipe, redirect to its page
   GET /import?url=...       start a background import and show a
@@ -98,7 +101,8 @@ CREATE TABLE IF NOT EXISTS recipes (
     pan TEXT DEFAULT '',
     done_temperature TEXT DEFAULT '',
     storage TEXT DEFAULT '',
-    tried INTEGER NOT NULL DEFAULT 0
+    tried INTEGER NOT NULL DEFAULT 0,
+    tags TEXT DEFAULT ''
 );
 CREATE TABLE IF NOT EXISTS ingredients (
     id INTEGER PRIMARY KEY,
@@ -155,8 +159,8 @@ def seed(conn):
             """INSERT INTO recipes
                (slug, title, description, source, submitted_by, prep_time,
                 cook_time, total_time, serves, oven_temperature, pan,
-                done_temperature, storage)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                done_temperature, storage, tags)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (
                 recipe["slug"],
                 recipe["title"],
@@ -171,6 +175,7 @@ def seed(conn):
                 recipe.get("pan", ""),
                 recipe.get("done_temperature", ""),
                 recipe.get("storage", ""),
+                ", ".join(recipe.get("tags") or []),
             ),
         )
         recipe_id = cur.lastrowid
@@ -196,13 +201,13 @@ def seed(conn):
 def init_db():
     conn = connect()
     conn.executescript(SCHEMA)
-    # Migration: recipes created before the tried flag need the column.
+    # Migration: recipes created before the tried flag / tags need them.
     cols = [r[1] for r in conn.execute("PRAGMA table_info(recipes)")]
-    if "tried" not in cols:
-        conn.execute(
-            "ALTER TABLE recipes ADD COLUMN tried INTEGER NOT NULL DEFAULT 0"
-        )
-        conn.commit()
+    for col, ddl in (("tried", "INTEGER NOT NULL DEFAULT 0"),
+                     ("tags", "TEXT DEFAULT ''")):
+        if col not in cols:
+            conn.execute(f"ALTER TABLE recipes ADD COLUMN {col} {ddl}")
+            conn.commit()
     seeded = seed(conn)
     conn.close()
     return seeded
@@ -215,6 +220,7 @@ def get_recipe(conn, slug):
     if row is None:
         return None
     recipe = dict(row)
+    recipe["tags"] = [t.strip() for t in (row["tags"] or "").split(",") if t.strip()]
     recipe["ingredients"] = [
         dict(r)
         for r in conn.execute(
@@ -233,11 +239,11 @@ def get_recipe(conn, slug):
     return recipe
 
 
-def list_recipes(conn, q=None):
+def list_recipes(conn, q=None, tag=None):
     if q:
         like = f"%{q}%"
         rows = conn.execute(
-            """SELECT slug, title, total_time, serves, tried FROM recipes
+            """SELECT slug, title, total_time, serves, tried, tags FROM recipes
                WHERE title LIKE ? OR description LIKE ?
                OR EXISTS (SELECT 1 FROM ingredients
                           WHERE ingredients.recipe_id = recipes.id
@@ -247,10 +253,17 @@ def list_recipes(conn, q=None):
         ).fetchall()
     else:
         rows = conn.execute(
-            "SELECT slug, title, total_time, serves, tried FROM recipes"
+            "SELECT slug, title, total_time, serves, tried, tags FROM recipes"
             " ORDER BY title"
         ).fetchall()
-    return [dict(r) for r in rows]
+    out = []
+    for r in rows:
+        d = dict(r)
+        d["tags"] = [t.strip() for t in (d["tags"] or "").split(",") if t.strip()]
+        if tag and tag.lower() not in [t.lower() for t in d["tags"]]:
+            continue
+        out.append(d)
+    return out
 
 
 def slugify(text):
@@ -263,8 +276,8 @@ def insert_recipe(conn, recipe, ingredients, steps, tried=False):
         """INSERT INTO recipes
            (slug, title, description, source, submitted_by, prep_time,
             cook_time, total_time, serves, oven_temperature, pan,
-            done_temperature, storage, tried)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            done_temperature, storage, tried, tags)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
         (
             recipe["slug"],
             recipe["title"],
@@ -280,6 +293,7 @@ def insert_recipe(conn, recipe, ingredients, steps, tried=False):
             recipe.get("done_temperature", ""),
             recipe.get("storage", ""),
             1 if tried else 0,
+            ", ".join(recipe.get("tags") or []),
         ),
     )
     recipe_id = cur.lastrowid
@@ -317,7 +331,7 @@ def update_recipe(conn, slug, recipe, ingredients, steps, tried):
         """UPDATE recipes SET title = ?, description = ?, source = ?,
            submitted_by = ?, prep_time = ?, cook_time = ?,
            total_time = ?, serves = ?, oven_temperature = ?, pan = ?,
-           done_temperature = ?, storage = ?, tried = ?
+           done_temperature = ?, storage = ?, tried = ?, tags = ?
            WHERE id = ?""",
         (
             recipe["title"],
@@ -333,6 +347,7 @@ def update_recipe(conn, slug, recipe, ingredients, steps, tried):
             recipe.get("done_temperature", ""),
             recipe.get("storage", ""),
             1 if tried else 0,
+            ", ".join(recipe.get("tags") or []),
             recipe_id,
         ),
     )
@@ -553,17 +568,19 @@ def recipe_from_json_ld(data, source_url):
         if isinstance(item, dict):
             item = item.get("text", "")
         if isinstance(item, str) and item.strip():
-            ingredients.append(item.strip())
+            # Recipe pages escape entities in JSON-LD ("1 shot&nbsp;espresso");
+            # unescape so the stored text is what the cook reads.
+            ingredients.append(html.unescape(item).replace("\xa0", " ").strip())
     return {
-        "title": (data.get("name") or "").strip(),
-        "description": (data.get("description") or "").strip(),
+        "title": html.unescape(data.get("name") or "").replace("\xa0", " ").strip(),
+        "description": html.unescape(data.get("description") or "").replace("\xa0", " ").strip(),
         "source": source_url,
         "prep_time": format_minutes(prep),
         "cook_time": format_minutes(cook),
         "total_time": format_minutes(total),
         "serves": parse_serves(data.get("recipeYield")),
         "ingredients": ingredients,
-        "steps": _instruction_texts(data.get("recipeInstructions")),
+        "steps": [html.unescape(t).replace("\xa0", " ") for t in _instruction_texts(data.get("recipeInstructions"))],
     }
 
 
@@ -1233,12 +1250,19 @@ def _parse_number(s):
 
 
 def _match_unit(rest):
-    """Match a leading unit in rest. Returns (family, canon, rest) or None."""
+    """Match a leading unit in rest. Returns (family, canon, rest) or None.
+
+    A trailing period after the unit is cocktail notation ("1 oz.
+    vodka") and is consumed, not part of the ingredient name.
+    """
     low = rest.lower()
     for alias in sorted(UNITS, key=len, reverse=True):
-        if low == alias or low.startswith(alias + " "):
+        if low == alias or low.startswith(alias + " ") or low.startswith(alias + "."):
             fam, canon, _factor = UNITS[alias]
-            return fam, canon, rest[len(alias):].strip()
+            tail = rest[len(alias):]
+            if tail.startswith("."):
+                tail = tail[1:]
+            return fam, canon, tail.strip()
     return None
 
 
@@ -1566,6 +1590,7 @@ ADD_FIELDS = [
     ("pan", "Pan", "text"),
     ("done_temperature", "Done temperature", "text"),
     ("storage", "Storage notes", "text"),
+    ("tags", "Tags — comma-separated (food, drink, sauce…)", "text"),
 ]
 
 
@@ -1642,6 +1667,7 @@ def parse_recipe_form(fields, slug=None):
         "pan": values["pan"].strip(),
         "done_temperature": values["done_temperature"].strip(),
         "storage": values["storage"].strip(),
+        "tags": [t.strip() for t in values["tags"].split(",") if t.strip()],
     }
     return values, recipe, ingredients, steps, "tried" in fields, None
 
@@ -1671,6 +1697,7 @@ def recipe_form_values(recipe):
         "pan": recipe["pan"],
         "done_temperature": recipe["done_temperature"],
         "storage": recipe["storage"],
+        "tags": ", ".join(recipe.get("tags") or []),
         "ingredients": "\n".join(lines),
         "steps": "\n".join(recipe["steps"]),
         "tried": recipe.get("tried"),
@@ -1828,7 +1855,8 @@ class Handler(BaseHTTPRequestHandler):
                         )
                     )
             elif path == "/":
-                recipes = list_recipes(conn, q or None)
+                tag = (query.get("tag", [""])[0] or "").strip()
+                recipes = list_recipes(conn, q or None, tag or None)
                 search = (
                     f"<form class='search' method='get' action='/'>"
                     f"<input type='search' name='q' placeholder='Search recipes…'"
@@ -1840,6 +1868,23 @@ class Handler(BaseHTTPRequestHandler):
                         f"<p>Results for “{html.escape(q)}” — "
                         f"<a href='/'>clear search</a></p>"
                     )
+                # Tag bar: every tag in use, as a filter link.
+                all_tags = []
+                for r in list_recipes(conn):
+                    for t in r["tags"]:
+                        if t not in all_tags:
+                            all_tags.append(t)
+                if all_tags:
+                    links = " ".join(
+                        f"<a href='/?tag={quote(t)}'>{html.escape(t)}</a>"
+                        for t in sorted(all_tags, key=str.lower)
+                    )
+                    search += f"<p>Tags: {links}</p>"
+                if tag:
+                    search += (
+                        f"<p>Showing “{html.escape(tag)}” — "
+                        f"<a href='/'>clear filter</a></p>"
+                    )
                 deleted = (query.get("deleted", [""])[0] or "").strip()
                 if deleted:
                     search += f"<p>Deleted “{html.escape(deleted)}”.</p>"
@@ -1848,8 +1893,16 @@ class Handler(BaseHTTPRequestHandler):
                     f"{html.escape(r['title'])}</a></h2>"
                     f"<p class='meta'>{html.escape(r['total_time'] or '')}"
                     f" · serves {r['serves']}"
-                    f"{' · ✓ Tried' if r.get('tried') else ''} · "
-                    f"<a href='/recipes/{html.escape(r['slug'])}/delete'>Delete</a>"
+                    f"{' · ✓ Tried' if r.get('tried') else ''}"
+                    + (
+                        " · " + " ".join(
+                            f"<a href='/?tag={quote(t)}'>{html.escape(t)}</a>"
+                            for t in r["tags"]
+                        )
+                        if r["tags"]
+                        else ""
+                    )
+                    + f" · <a href='/recipes/{html.escape(r['slug'])}/delete'>Delete</a>"
                     "</p></div>"
                     for r in recipes
                 )
@@ -1957,6 +2010,14 @@ class Handler(BaseHTTPRequestHandler):
                     # Board of draggable, resizable section cards
                     # (issue #1, darkBoard-style nodes).
                     details = storage + source
+                    tag_links = (
+                        "<p>Tags: " + " ".join(
+                            f"<a href='/?tag={quote(t)}'>{html.escape(t)}</a>"
+                            for t in recipe.get("tags") or []
+                        ) + "</p>"
+                        if recipe.get("tags")
+                        else ""
+                    )
                     details_node = (
                         "<div class='node' data-card='details'>"
                         "<div class='node-head'><span class='grip'>⠿</span>"
@@ -1977,7 +2038,7 @@ class Handler(BaseHTTPRequestHandler):
                         "Recipe</div>"
                         f"<div class='node-body'><p>"
                         f"{html.escape(recipe['description'])}</p>"
-                        f"<p>{chips}</p></div>"
+                        f"<p>{chips}</p>{tag_links}</div>"
                         "<div class='resize-handle'></div></div>"
                         "<div class='node' data-card='ingredients'>"
                         "<div class='node-head'><span class='grip'>⠿</span>"

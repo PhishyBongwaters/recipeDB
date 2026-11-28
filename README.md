@@ -84,6 +84,14 @@ edited title keeps its URL. Ingredient groups (dough / boiling water
 bath / toppings on the bagel) show as `[Part]` header lines in the
 ingredients box and are kept through an edit.
 
+## Tags
+
+Recipes can carry tags — food, drink, sauce, or anything else,
+comma-separated in the Tags field on the add and edit forms. The list
+page shows every tag in use as a filter link, and `/?tag=drink` shows
+only that tag. Tags appear on list cards and on the recipe page, and
+in the JSON API as a list.
+
 ## Tried
 
 A recipe you have made gets a ✓ Tried mark: tick "Tried it" on the
