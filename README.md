@@ -123,8 +123,12 @@ so it can't overwrite anything you're typing.
 - **Recipe pages:** the page is fetched and its schema.org Recipe
   JSON-LD block is read (title, ingredients, steps, times, serves).
   The fetch uses a plain curl-style user agent: browser user agents
-  get Cloudflare-blocked on some recipe sites. Pages without recipe
-  details fail with a plain error instead of guessing.
+  get Cloudflare-blocked on some recipe sites. Pages with no JSON-LD
+  (old plain-HTML sites like donair.org) fall back to reading the
+  page text — main-content paragraphs/lists split on a
+  Directions/Instructions heading, "N each of" groups expanded,
+  oven temperature and bake time picked out of the steps. Pages
+  without recipe details fail with a plain error instead of guessing.
 - **YouTube:** title, description and English captions come from
   yt-dlp. Ingredients usually come from the description's
   Ingredients section, steps from a Method/Instructions section

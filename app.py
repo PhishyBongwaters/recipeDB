@@ -74,6 +74,7 @@ import tempfile
 import threading
 import time
 from glob import glob
+from html.parser import HTMLParser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.error import HTTPError, URLError
@@ -410,7 +411,11 @@ def delete_recipe(conn, slug):
 #   * Recipe pages: fetch the HTML (plain curl-style UA — browser UAs
 #     get Cloudflare-blocked on some recipe sites, verified 2026-11-27)
 #     and read the schema.org Recipe JSON-LD block most recipe blogs
-#     publish. Deterministic, no model needed.
+#     publish. Deterministic, no model needed. Pages with no JSON-LD
+#     (old plain-HTML sites, e.g. donair.org) fall back to reading the
+#     page text: the main content's paragraphs/lists split on a
+#     Directions/Instructions heading, with "N each of" ingredient
+#     groups expanded (see extract_plain_recipe).
 #   * YouTube: yt-dlp for the title/description/captions. Ingredients
 #     usually live in the video description; steps come from a
 #     "Method"/"Instructions" section there, or the transcript is
@@ -581,6 +586,224 @@ def recipe_from_json_ld(data, source_url):
         "serves": parse_serves(data.get("recipeYield")),
         "ingredients": ingredients,
         "steps": [html.unescape(t).replace("\xa0", " ") for t in _instruction_texts(data.get("recipeInstructions"))],
+    }
+
+
+class _PlainPageParser(HTMLParser):
+    """Ordered text blocks from a page, grouped by content container.
+
+    Collects <p>, <li> and <h2>-<h4> blocks in document order, plus
+    the <h1> and <title> text. A block belongs to a container when it
+    sits inside <article>/<main> or a div whose class list has
+    content / entry-content / article-body / recipe-content /
+    post-content, or whose id is content/main. Old Drupal pages have
+    several such divs (sidebar ads, the article, the comment form),
+    so blocks are grouped per container and the caller uses the
+    richest group; sidebar and nav blocks outside any container are
+    only used when the page has no container at all. <form> contents
+    are skipped outright — a comment form is never the recipe.
+    """
+
+    CONTENT_TAGS = {"article", "main"}
+    CONTENT_CLASSES = {"content", "entry-content", "article-body",
+                       "recipe-content", "post-content"}
+    CONTENT_IDS = {"content", "main"}
+    BLOCK_KINDS = {"p": "p", "li": "li", "h2": "h", "h3": "h", "h4": "h"}
+    SKIP_TAGS = {"script", "style", "header", "nav", "footer", "aside",
+                 "form"}
+
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.title_text = ""
+        self.h1_text = ""
+        self.blocks = []  # (kind, text, container_id or None)
+        self._stack = []  # (in_content, container_id) per open element
+        self._container_seq = 0
+        self._skip = 0
+        self._in_title = False
+        self._in_h1 = False
+        self._cur_kind = None
+        self._cur_container = None
+        self._cur_text = []
+
+    def _current(self):
+        return self._stack[-1] if self._stack else (False, None)
+
+    def handle_starttag(self, tag, attrs):
+        if tag in self.SKIP_TAGS:
+            self._skip += 1
+        if tag == "title":
+            self._in_title = True
+        if tag == "h1":
+            self._in_h1 = True
+        attrs_d = dict(attrs)
+        classes = set((attrs_d.get("class") or "").split())
+        parent_in, parent_cid = self._current()
+        is_container = (
+            tag in self.CONTENT_TAGS
+            or bool(classes & self.CONTENT_CLASSES)
+            or attrs_d.get("id") in self.CONTENT_IDS
+        )
+        mine = parent_in or is_container
+        cid = parent_cid
+        if mine and not parent_in:
+            # A new content root: its own group of blocks.
+            self._container_seq += 1
+            cid = self._container_seq
+        self._stack.append((mine, cid if mine else None))
+        if tag in self.BLOCK_KINDS and not self._skip:
+            self._finish_block()
+            self._cur_kind = self.BLOCK_KINDS[tag]
+            self._cur_container = self._current()[1]
+            self._cur_text = []
+
+    def handle_endtag(self, tag):
+        if tag in self.SKIP_TAGS and self._skip:
+            self._skip -= 1
+        if tag == "title":
+            self._in_title = False
+        if tag == "h1":
+            self._in_h1 = False
+        if tag in self.BLOCK_KINDS:
+            self._finish_block()
+        if self._stack:
+            self._stack.pop()
+
+    def handle_data(self, data):
+        if self._skip:
+            return
+        if self._in_title:
+            self.title_text += data
+        if self._in_h1:
+            self.h1_text += data
+        if self._cur_kind is not None:
+            self._cur_text.append(data)
+
+    def _finish_block(self):
+        if self._cur_kind is None:
+            return
+        text = re.sub(r"\s+", " ", "".join(self._cur_text)).strip()
+        if text:
+            self.blocks.append((self._cur_kind, text, self._cur_container))
+        self._cur_kind = None
+        self._cur_text = []
+
+    def content_blocks(self):
+        """Blocks from the richest content container, else all blocks."""
+        groups = {}
+        for kind, text, cid in self.blocks:
+            if cid is not None:
+                groups.setdefault(cid, []).append((kind, text, cid))
+        if groups:
+            # Richest group wins; ties keep the earliest container.
+            return max(groups.values(), key=len)
+        return self.blocks
+
+
+DIRECTION_HEADINGS = {
+    "directions", "instructions", "method", "preparation",
+    "how to make", "steps", "cooking instructions",
+}
+
+
+def _is_direction_heading(text):
+    low = text.strip().lower().rstrip(":").strip()
+    return low in DIRECTION_HEADINGS or low.startswith(
+        ("directions", "instructions", "how to make"))
+
+
+def _plain_cook_minutes(steps_text):
+    """'bake for 1 hour and 20 minutes' -> 80, else None."""
+    m = re.search(
+        r"(?:bake|cook|roast|simmer)\s+for\s+"
+        r"(?:(\d+)\s*hours?\s*(?:and\s*)?)?"
+        r"(?:(\d+)\s*minutes?)?",
+        steps_text, re.IGNORECASE)
+    if not m or not any(m.groups()):
+        return None
+    return int(m.group(1) or 0) * 60 + int(m.group(2) or 0)
+
+
+def _plain_oven_temperature(steps_text):
+    """'Preheat the oven to 350 degrees' -> '350 degrees F'."""
+    m = re.search(
+        r"preheat[^.;]{0,80}?\bto\s+(\d{2,3})\s*(?:degrees|°)",
+        steps_text, re.IGNORECASE)
+    if not m:
+        return ""
+    return f"{m.group(1)} degrees F"
+
+
+def extract_plain_recipe(html_text, source_url):
+    """Recipe from a plain-HTML page with no JSON-LD, or None.
+
+    Splits the main content's blocks on a Directions/Instructions
+    heading: the first paragraph before it is the description, the
+    rest are ingredients, the list after it is the steps. A line like
+    '1 teaspoon each of' followed by a list expands to one amount
+    per item ('1 teaspoon ground oregano', ...). A paragraph after
+    the steps list is a serving note, folded into the description.
+    Returns None when the page has no such heading or no usable
+    ingredients/steps — the caller then reports a plain failure
+    instead of guessing.
+    """
+    parser = _PlainPageParser()
+    parser.feed(html_text)
+    parser.close()
+    title = (parser.h1_text or parser.title_text).strip()
+    title = re.split(r"\s+[|\-–—]\s+", title)[0].strip()
+    blocks = parser.content_blocks()
+    heading_idx = None
+    for i, (kind, text, _in) in enumerate(blocks):
+        if kind in ("p", "h") and _is_direction_heading(text):
+            heading_idx = i
+            break
+    if heading_idx is None:
+        return None
+    pre = blocks[:heading_idx]
+    post = blocks[heading_idx + 1:]
+    description = ""
+    ingredient_blocks = pre
+    if pre and pre[0][0] == "p":
+        description = pre[0][1]
+        ingredient_blocks = pre[1:]
+    ingredients = []
+    pending_amount = None
+    for kind, text, _in in ingredient_blocks:
+        m = re.match(r"^(.+?)\s+each of\s*$", text, re.IGNORECASE)
+        if kind == "p" and m:
+            pending_amount = m.group(1).strip()
+            continue
+        if kind == "li" and pending_amount:
+            ingredients.append(f"{pending_amount} {text}")
+            continue
+        pending_amount = None
+        ingredients.append(text)
+    step_items = [t for kind, t, _in in post if kind == "li"]
+    trailing = [t for kind, t, _in in post if kind == "p"]
+    if step_items:
+        steps = step_items
+        if trailing:
+            description = (description + " " + " ".join(trailing)).strip()
+    elif trailing:
+        steps = trailing
+    else:
+        steps = []
+    if not title or not ingredients or not steps:
+        return None
+    steps_text = " ".join(steps)
+    cook = _plain_cook_minutes(steps_text)
+    return {
+        "title": title,
+        "description": description,
+        "source": source_url,
+        "prep_time": "",
+        "cook_time": format_minutes(cook),
+        "total_time": format_minutes(cook),
+        "serves": None,
+        "oven_temperature": _plain_oven_temperature(steps_text),
+        "ingredients": ingredients,
+        "steps": steps,
     }
 
 
@@ -901,20 +1124,29 @@ def import_web(url, on_step=None):
     final_url, html_text = fetch_url(url)
     _step(on_step, "Reading the recipe details…")
     data = extract_json_ld(html_text)
-    if data is None:
-        raise ImportFailed(
-            "No recipe details found on that page — it may not publish "
-            "them, or it blocked the fetch."
+    if data is not None:
+        recipe = recipe_from_json_ld(data, final_url)
+        note = (
+            f"Imported from the page: {len(recipe['ingredients'])} ingredients, "
+            f"{len(recipe['steps'])} steps. Check it over, then save."
         )
-    recipe = recipe_from_json_ld(data, final_url)
+    else:
+        _step(on_step, "No structured recipe data — reading the page text…")
+        recipe = extract_plain_recipe(html_text, final_url)
+        if recipe is None:
+            raise ImportFailed(
+                "No recipe details found on that page — it may not publish "
+                "them, or it blocked the fetch."
+            )
+        note = (
+            "Imported from the page text (no structured recipe data on "
+            f"the page): {len(recipe['ingredients'])} ingredients, "
+            f"{len(recipe['steps'])} steps. Check it over, then save."
+        )
     if not recipe["title"] or not recipe["ingredients"]:
         raise ImportFailed(
             "That page has recipe details but they look empty."
         )
-    note = (
-        f"Imported from the page: {len(recipe['ingredients'])} ingredients, "
-        f"{len(recipe['steps'])} steps. Check it over, then save."
-    )
     return recipe, note
 
 
@@ -1765,7 +1997,7 @@ def import_progress_html(job_id):
         "setVal('title',r.title);setVal('description',r.description);"
         "setVal('source',r.source);setVal('prep_time',r.prep_time);"
         "setVal('cook_time',r.cook_time);setVal('total_time',r.total_time);"
-        "setVal('serves',r.serves);"
+        "setVal('serves',r.serves);setVal('oven_temperature',r.oven_temperature);"
         "document.getElementById('ingredients').value=(r.ingredients||[]).join('\\n');"
         "document.getElementById('steps').value=(r.steps||[]).join('\\n');"
         "var out='<p>'+esc(job.note)+'</p>';"
