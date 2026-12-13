@@ -14,9 +14,16 @@ by the Dockerfile). /data holds only the SQLite database, recipes.db.
 Routes:
   GET /                     recipe list (HTML), ?q= searches title,
                             description and ingredients; ?tag= filters
-                            by tag (food, drink, sauce…). Tags are set
-                            on the add/edit form, comma-separated, and
-                            shown on list cards and recipe pages.
+                            by tag (food, drink, sauce…); ?favorite=1
+                            shows favorites only (favorites sort
+                            first, marked ★). Tags are set on the
+                            add/edit form, comma-separated, and shown
+                            on list cards and recipe pages. Saving a
+                            recipe also auto-tags it from its title
+                            and ingredients (drink + spirit, sauce, or
+                            food) merged with any tags typed by hand;
+                            untagged recipes already in the database
+                            are backfilled the same way on start.
   GET /add                  add-recipe form (HTML)
   POST /add                 save a new recipe, redirect to its page
   GET /import?url=...       start a background import and show a
@@ -49,6 +56,12 @@ Routes:
                             the "Tried it" checkbox on the add/edit form;
                             tried recipes show a ✓ Tried mark on the list
                             and a chip on the recipe page.
+  POST /recipes/<slug>/favorite flip the recipe's favorite flag,
+                            redirect back to where the button was
+                            (list card or recipe page). Also settable
+                            from the "Favorite" checkbox on the
+                            add/edit form; favorites show a ★ mark on
+                            the list and a chip on the recipe page.
   GET /api/recipes          all recipes (JSON), ?q= filters the same way
   GET /api/recipes/<slug>   one recipe (JSON)
   GET /health               {"status": "ok"}
@@ -73,6 +86,7 @@ import sys
 import tempfile
 import threading
 import time
+import unicodedata
 from glob import glob
 from html.parser import HTMLParser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -103,7 +117,8 @@ CREATE TABLE IF NOT EXISTS recipes (
     done_temperature TEXT DEFAULT '',
     storage TEXT DEFAULT '',
     tried INTEGER NOT NULL DEFAULT 0,
-    tags TEXT DEFAULT ''
+    tags TEXT DEFAULT '',
+    favorite INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS ingredients (
     id INTEGER PRIMARY KEY,
@@ -133,6 +148,202 @@ def connect():
     conn = sqlite3.connect(DB_PATH)
     conn.row_factory = sqlite3.Row
     return conn
+
+
+# --- Auto tags ---
+# A recipe is tagged from its title and ingredients so adding a drink
+# does not mean remembering to type "drink, gin" by hand. Detection
+# is deliberately conservative and ordered: an explicit drink title
+# wins, then a sauce title (but "meatballs in tomato sauce" is food,
+# not sauce), then a food title (bourbon chicken and rum cake stay
+# food even though they contain spirits), then drink ingredients,
+# then a sauce-shaped ingredient list, and food is the default.
+# Spirit tags follow the house style already in the database: base
+# spirits plus kahlua, not every liqueur, wine float or garnish.
+
+def _norm_text(text):
+    """Lowercase, accent-free text for keyword matching (Kahlúa)."""
+    text = unicodedata.normalize("NFKD", text or "")
+    text = "".join(c for c in text if not unicodedata.combining(c))
+    return text.lower().replace("’", "'")
+
+
+# (tag, pattern) — order here is only a tie-break; detected spirits
+# are ordered by where they first appear in the ingredients.
+_SPIRIT_PATTERNS = [
+    ("gin", r"\bgin\b"),
+    ("vodka", r"\bvodka\b"),
+    ("rum", r"\brum\b"),
+    ("tequila", r"\btequila\b"),
+    ("mezcal", r"\bmezcal\b"),
+    ("whiskey", r"\b(?:whiskey|whisky|bourbon|scotch)\b|\brye whiskey\b"),
+    ("brandy", r"\b(?:brandy|cognac)\b"),
+    ("kahlua", r"\bkahlua\b|\bcoffee liqueur\b"),
+]
+
+# Drink ingredients that are not base spirits: liqueurs, fortified
+# wine, mixers and bitters. Wine/beer are matched after stripping
+# "wine vinegar" / "ginger beer" / "root beer" (see detect_tags).
+_DRINK_INGREDIENT = re.compile(
+    r"\b(?:aperol|campari|vermouth|chartreuse|maraschino|cointreau"
+    r"|triple sec|chambord|baileys|irish cream|amaro|absinthe|lillet"
+    r"|prosecco|champagne|cava|sake|soju|schnapps|liqueur|bitters"
+    r"|club soda|soda water|sparkling water|tonic water|ginger ale"
+    r"|wine|beer)\b"
+)
+
+_DRINK_TITLE = re.compile(
+    r"\b(?:cocktail|mocktail|martini|margarita|negroni|daiquiri|mojito"
+    r"|spritz|spritzer|sangria|eggnog|mulled wine|bloody mary"
+    r"|moscow mule|old fashioned|manhattan|mimosa|bellini|lemonade"
+    r"|smoothie|milkshake|fizz|cooler|refresher|punch)\b"
+)
+
+_SAUCE_TITLE = re.compile(
+    r"\b(?:sauce|dressing|marinade|chimichurri|aioli|salsa|gravy"
+    r"|glaze|dip)\b"
+)
+
+_FOOD_TITLE = re.compile(
+    r"\b(?:meatloaf|meatballs?|chicken|beef|pork|steak|ribs?|wings?"
+    r"|salmon|shrimp|pasta|spaghetti|lasagna|pizza|burger|sandwich"
+    r"|bagel|bread|loaf|cake|cookies?|brownies?|muffins?|pie|soup"
+    r"|stew|chili|curry|casserole|roast|salad|tacos?|burritos?"
+    r"|pancakes?|waffles?|omelettes?|omelets?)\b"
+)
+
+_TAG_CATEGORIES = {"food", "drink", "sauce"}
+
+
+def _ingredient_texts(ingredients):
+    texts = []
+    for item in ingredients or []:
+        if isinstance(item, str):
+            texts.append(item)
+        elif isinstance(item, dict):
+            texts.append(item.get("text", ""))
+        elif isinstance(item, (list, tuple)) and len(item) >= 2:
+            texts.append(str(item[1]))
+    return texts
+
+
+def detect_tags(title, ingredients):
+    """Tags detected from a recipe's title and ingredients.
+
+    Returns an ordered list like ["drink", "gin", "vodka"],
+    ["sauce"] or ["food"]. Pure function of the recipe text, so it
+    is used the same way on save, on import preview, and when
+    backfilling untagged recipes already in the database.
+    """
+    title_n = _norm_text(title)
+    ing_n = _norm_text("\n".join(_ingredient_texts(ingredients)))
+    # False friends: vinegar and soft drinks are not wine/beer.
+    ing_clean = re.sub(r"\b(?:red |white )?wine vinegar\b", "vinegar", ing_n)
+    ing_clean = re.sub(r"\b(?:ginger|root) beer\b", "soda", ing_clean)
+
+    spirits = []
+    for tag, pattern in _SPIRIT_PATTERNS:
+        m = re.search(pattern, ing_clean)
+        if m:
+            spirits.append((m.start(), tag))
+        elif re.search(pattern, title_n):
+            spirits.append((len(ing_clean) + 1, tag))
+    spirit_tags = [tag for _pos, tag in sorted(spirits)]
+
+    syrup_citrus = (
+        "simple syrup" in ing_clean
+        and re.search(r"\b(?:lemon|lime) juice\b", ing_clean)
+    )
+    drink_ingredient = bool(
+        spirit_tags or _DRINK_INGREDIENT.search(ing_clean) or syrup_citrus
+    )
+
+    # "Meatballs in tomato sauce" is a dish in a sauce, not a sauce.
+    food_in_sauce = bool(
+        re.search(r"\bin (?:a |the )?(?:\w+ )?sauce\b", title_n)
+        and _FOOD_TITLE.search(title_n)
+    )
+    if _DRINK_TITLE.search(title_n):
+        category = "drink"
+    elif _SAUCE_TITLE.search(title_n) and not food_in_sauce:
+        category = "sauce"
+    elif _FOOD_TITLE.search(title_n):
+        category = "food"
+    elif drink_ingredient:
+        category = "drink"
+    elif (
+        "ketchup" in ing_clean
+        and re.search(r"\b(?:vinegar|molasses|brown sugar)\b", ing_clean)
+        and not re.search(r"\b(?:ground beef|ground pork|chicken|flour)\b",
+                          ing_clean)
+    ):
+        category = "sauce"
+    else:
+        category = "food"
+
+    if category == "drink":
+        return ["drink"] + spirit_tags
+    return [category]
+
+
+def merge_tags(existing, detected):
+    """Merge detected tags with hand-typed ones, normalized.
+
+    Detected tags come first (drink, gin, then the cook's own tags),
+    everything is lowercased and deduped — so "Drink, Gin" and
+    "drink, gin" stop showing as different tags. A category typed by
+    hand (food/drink/sauce) wins over a different detected category:
+    the cook overrules the detector, and spirit tags are only kept
+    when the recipe is a drink.
+    """
+    existing = [t.strip().lower() for t in (existing or []) if t.strip()]
+    detected = [t.strip().lower() for t in (detected or []) if t.strip()]
+    hand_category = next((t for t in existing if t in _TAG_CATEGORIES), None)
+    if hand_category and hand_category not in detected:
+        detected = [t for t in detected if t not in _TAG_CATEGORIES]
+        if hand_category != "drink":
+            spirit_names = {tag for tag, _p in _SPIRIT_PATTERNS}
+            detected = [t for t in detected if t not in spirit_names]
+    out, seen = [], set()
+    for tag in detected + existing:
+        if tag not in seen:
+            seen.add(tag)
+            out.append(tag)
+    return out
+
+
+def backfill_tags(conn):
+    """Tag recipes that have no tags at all, from their own text.
+
+    Only empty-tag recipes are touched — a recipe the cook already
+    tagged is left exactly as tagged. Runs on start, so deploying
+    the detector also fixes recipes added before it existed.
+    Returns how many recipes were tagged.
+    """
+    rows = conn.execute(
+        "SELECT id, title FROM recipes"
+        " WHERE tags IS NULL OR trim(tags) = ''"
+    ).fetchall()
+    tagged = 0
+    for row in rows:
+        ingredients = [
+            r[0]
+            for r in conn.execute(
+                "SELECT text FROM ingredients WHERE recipe_id = ?"
+                " ORDER BY position",
+                (row[0],),
+            )
+        ]
+        tags = detect_tags(row[1], ingredients)
+        if tags:
+            conn.execute(
+                "UPDATE recipes SET tags = ? WHERE id = ?",
+                (", ".join(tags), row[0]),
+            )
+            tagged += 1
+    if tagged:
+        conn.commit()
+    return tagged
 
 
 def seed(conn):
@@ -176,7 +387,11 @@ def seed(conn):
                 recipe.get("pan", ""),
                 recipe.get("done_temperature", ""),
                 recipe.get("storage", ""),
-                ", ".join(recipe.get("tags") or []),
+                ", ".join(merge_tags(
+                    recipe.get("tags"),
+                    detect_tags(recipe["title"],
+                                recipe.get("ingredients", [])),
+                )),
             ),
         )
         recipe_id = cur.lastrowid
@@ -202,14 +417,20 @@ def seed(conn):
 def init_db():
     conn = connect()
     conn.executescript(SCHEMA)
-    # Migration: recipes created before the tried flag / tags need them.
+    # Migration: recipes created before the tried flag / tags /
+    # favorite flag need them.
     cols = [r[1] for r in conn.execute("PRAGMA table_info(recipes)")]
     for col, ddl in (("tried", "INTEGER NOT NULL DEFAULT 0"),
-                     ("tags", "TEXT DEFAULT ''")):
+                     ("tags", "TEXT DEFAULT ''"),
+                     ("favorite", "INTEGER NOT NULL DEFAULT 0")):
         if col not in cols:
             conn.execute(f"ALTER TABLE recipes ADD COLUMN {col} {ddl}")
             conn.commit()
     seeded = seed(conn)
+    backfilled = backfill_tags(conn)
+    if backfilled:
+        print(f"recipeDB: auto-tagged {backfilled} untagged recipe(s)",
+              flush=True)
     conn.close()
     return seeded
 
@@ -240,28 +461,33 @@ def get_recipe(conn, slug):
     return recipe
 
 
-def list_recipes(conn, q=None, tag=None):
+def list_recipes(conn, q=None, tag=None, favorite=False):
+    # Favorites sort first so the starred recipes are the easy ones
+    # to reach; everything else stays alphabetical.
     if q:
         like = f"%{q}%"
         rows = conn.execute(
-            """SELECT slug, title, total_time, serves, tried, tags FROM recipes
+            """SELECT slug, title, total_time, serves, tried, tags, favorite
+               FROM recipes
                WHERE title LIKE ? OR description LIKE ?
                OR EXISTS (SELECT 1 FROM ingredients
                           WHERE ingredients.recipe_id = recipes.id
                           AND ingredients.text LIKE ?)
-               ORDER BY title""",
+               ORDER BY favorite DESC, title""",
             (like, like, like),
         ).fetchall()
     else:
         rows = conn.execute(
-            "SELECT slug, title, total_time, serves, tried, tags FROM recipes"
-            " ORDER BY title"
+            "SELECT slug, title, total_time, serves, tried, tags, favorite"
+            " FROM recipes ORDER BY favorite DESC, title"
         ).fetchall()
     out = []
     for r in rows:
         d = dict(r)
         d["tags"] = [t.strip() for t in (d["tags"] or "").split(",") if t.strip()]
         if tag and tag.lower() not in [t.lower() for t in d["tags"]]:
+            continue
+        if favorite and not d.get("favorite"):
             continue
         out.append(d)
     return out
@@ -277,8 +503,8 @@ def insert_recipe(conn, recipe, ingredients, steps, tried=False):
         """INSERT INTO recipes
            (slug, title, description, source, submitted_by, prep_time,
             cook_time, total_time, serves, oven_temperature, pan,
-            done_temperature, storage, tried, tags)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            done_temperature, storage, tried, tags, favorite)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
         (
             recipe["slug"],
             recipe["title"],
@@ -295,6 +521,7 @@ def insert_recipe(conn, recipe, ingredients, steps, tried=False):
             recipe.get("storage", ""),
             1 if tried else 0,
             ", ".join(recipe.get("tags") or []),
+            1 if recipe.get("favorite") else 0,
         ),
     )
     recipe_id = cur.lastrowid
@@ -323,16 +550,23 @@ def update_recipe(conn, slug, recipe, ingredients, steps, tried):
     order. Returns True when a recipe was updated.
     """
     row = conn.execute(
-        "SELECT id FROM recipes WHERE slug = ?", (slug,)
+        "SELECT id, favorite FROM recipes WHERE slug = ?", (slug,)
     ).fetchone()
     if row is None:
         return False
     recipe_id = row[0]
+    # A caller that does not mention favorite leaves it as it was,
+    # so an edit path that forgets the checkbox cannot unstar a
+    # recipe by accident. The form always sends it explicitly.
+    favorite = recipe.get("favorite")
+    if favorite is None:
+        favorite = row[1]
     conn.execute(
         """UPDATE recipes SET title = ?, description = ?, source = ?,
            submitted_by = ?, prep_time = ?, cook_time = ?,
            total_time = ?, serves = ?, oven_temperature = ?, pan = ?,
-           done_temperature = ?, storage = ?, tried = ?, tags = ?
+           done_temperature = ?, storage = ?, tried = ?, tags = ?,
+           favorite = ?
            WHERE id = ?""",
         (
             recipe["title"],
@@ -349,6 +583,7 @@ def update_recipe(conn, slug, recipe, ingredients, steps, tried):
             recipe.get("storage", ""),
             1 if tried else 0,
             ", ".join(recipe.get("tags") or []),
+            1 if favorite else 0,
             recipe_id,
         ),
     )
@@ -369,19 +604,35 @@ def update_recipe(conn, slug, recipe, ingredients, steps, tried):
     return True
 
 
-def toggle_tried(conn, slug):
-    """Flip a recipe's tried flag. Returns the new value (True/False),
-    or None when there is no such recipe.
-    """
+def _toggle_flag(conn, slug, column):
+    """Flip a 0/1 recipe flag. The column name is never user input —
+    it is whitelisted here because SQL cannot bind an identifier."""
+    if column not in ("tried", "favorite"):
+        raise ValueError(f"not a toggleable flag: {column!r}")
     row = conn.execute(
-        "SELECT tried FROM recipes WHERE slug = ?", (slug,)
+        f"SELECT {column} FROM recipes WHERE slug = ?", (slug,)
     ).fetchone()
     if row is None:
         return None
     new = 0 if row[0] else 1
-    conn.execute("UPDATE recipes SET tried = ? WHERE slug = ?", (new, slug))
+    conn.execute(
+        f"UPDATE recipes SET {column} = ? WHERE slug = ?", (new, slug))
     conn.commit()
     return bool(new)
+
+
+def toggle_tried(conn, slug):
+    """Flip a recipe's tried flag. Returns the new value (True/False),
+    or None when there is no such recipe.
+    """
+    return _toggle_flag(conn, slug, "tried")
+
+
+def toggle_favorite(conn, slug):
+    """Flip a recipe's favorite flag. Returns the new value
+    (True/False), or None when there is no such recipe.
+    """
+    return _toggle_flag(conn, slug, "favorite")
 
 
 def delete_recipe(conn, slug):
@@ -1147,6 +1398,9 @@ def import_web(url, on_step=None):
         raise ImportFailed(
             "That page has recipe details but they look empty."
         )
+    # Prefill the Tags field too, so the cook sees (and can change)
+    # the auto-detected tags before saving.
+    recipe["tags"] = detect_tags(recipe["title"], recipe["ingredients"])
     return recipe, note
 
 
@@ -1175,6 +1429,7 @@ def import_youtube(url, on_step=None):
         "serves": None,
         "ingredients": ingredients,
         "steps": steps,
+        "tags": detect_tags(title, ingredients),
         "transcript": transcript,
     }
     if not title:
@@ -1627,6 +1882,11 @@ def page(title, body):
         "button.theme-toggle{padding:.3rem .6rem;font-size:.9rem;"
         "background:transparent;color:var(--fg);"
         "border:1px solid var(--border)}"
+        ".fav{color:#f0b429}"
+        "button.fav-btn{padding:.2rem .55rem;font-size:.95rem;"
+        "background:transparent;color:var(--muted);"
+        "border:1px solid var(--border)}"
+        "button.fav-btn.on{color:#f0b429;border-color:#f0b429}"
         ".error{background:var(--error-bg);border:1px solid var(--error-border);"
         "border-radius:6px;padding:.75rem 1rem}"
         ".progress{border:1px solid var(--border);border-radius:6px;"
@@ -1822,7 +2082,7 @@ ADD_FIELDS = [
     ("pan", "Pan", "text"),
     ("done_temperature", "Done temperature", "text"),
     ("storage", "Storage notes", "text"),
-    ("tags", "Tags — comma-separated (food, drink, sauce…)", "text"),
+    ("tags", "Tags — comma-separated (auto-detected if left blank)", "text"),
 ]
 
 
@@ -1850,6 +2110,9 @@ def parse_recipe_form(fields, slug=None):
     values = {name: fields.get(name, "") for name, _, _ in ADD_FIELDS}
     values["ingredients"] = fields.get("ingredients", "")
     values["steps"] = fields.get("steps", "")
+    # Keep checkbox state so an error re-render does not lose it.
+    values["tried"] = "tried" in fields
+    values["favorite"] = "favorite" in fields
     title = values["title"].strip()
     # Ingredient lines are (part, text) pairs. A line like "[Dough]"
     # starts a new part group — that is how the edit form round-trips
@@ -1899,7 +2162,15 @@ def parse_recipe_form(fields, slug=None):
         "pan": values["pan"].strip(),
         "done_temperature": values["done_temperature"].strip(),
         "storage": values["storage"].strip(),
-        "tags": [t.strip() for t in values["tags"].split(",") if t.strip()],
+        # Hand-typed tags merged with auto-detected ones: leaving the
+        # field blank still tags the recipe (drink, gin…), and typing
+        # your own tags keeps them — a hand-typed category wins over
+        # a different detected one (see merge_tags).
+        "tags": merge_tags(
+            [t.strip() for t in values["tags"].split(",") if t.strip()],
+            detect_tags(title, [text for _part, text in ingredients]),
+        ),
+        "favorite": "favorite" in fields,
     }
     return values, recipe, ingredients, steps, "tried" in fields, None
 
@@ -1933,6 +2204,7 @@ def recipe_form_values(recipe):
         "ingredients": "\n".join(lines),
         "steps": "\n".join(recipe["steps"]),
         "tried": recipe.get("tried"),
+        "favorite": recipe.get("favorite"),
     }
 
 
@@ -1953,12 +2225,15 @@ def add_form(values=None, error=None, action="/add",
             f" value='{html.escape(values.get(name, ''), quote=True)}'>"
         )
     checked = " checked" if values.get("tried") else ""
+    fav_checked = " checked" if values.get("favorite") else ""
     parts.append(
         "<label for='ingredients'>Ingredients * — one per line ([Part] starts a group)</label>"
         f"<textarea id='ingredients' name='ingredients'>{html.escape(values.get('ingredients', ''))}</textarea>"
         "<label for='steps'>Steps * — one per line</label>"
         f"<textarea id='steps' name='steps'>{html.escape(values.get('steps', ''))}</textarea>"
         f"<label><input type='checkbox' name='tried'{checked}> Tried it</label>"
+        f"<label><input type='checkbox' name='favorite'{fav_checked}>"
+        " <span class='fav'>★</span> Favorite</label>"
         f"<p><button type='submit'>{html.escape(submit_label)}</button></p>"
         "</form>"
     )
@@ -1998,6 +2273,7 @@ def import_progress_html(job_id):
         "setVal('source',r.source);setVal('prep_time',r.prep_time);"
         "setVal('cook_time',r.cook_time);setVal('total_time',r.total_time);"
         "setVal('serves',r.serves);setVal('oven_temperature',r.oven_temperature);"
+        "setVal('tags',(r.tags||[]).join(', '));"
         "document.getElementById('ingredients').value=(r.ingredients||[]).join('\\n');"
         "document.getElementById('steps').value=(r.steps||[]).join('\\n');"
         "var out='<p>'+esc(job.note)+'</p>';"
@@ -2021,6 +2297,26 @@ def import_progress_html(job_id):
         + add_form()
         + "</fieldset>"
         + script
+    )
+
+
+def favorite_button_html(slug, is_favorite, next_path):
+    """One-tap ★ toggle, used on list cards and the recipe page.
+
+    `next_path` is where the POST redirects back to, so starring
+    from the list stays on the list. The handler only honours
+    same-site paths.
+    """
+    star = "★" if is_favorite else "☆"
+    label = "Favorited" if is_favorite else "Favorite"
+    on = " on" if is_favorite else ""
+    return (
+        "<form method='post' style='display:inline' action='/recipes/"
+        f"{html.escape(slug, quote=True)}/favorite'>"
+        f"<input type='hidden' name='next'"
+        f" value='{html.escape(next_path, quote=True)}'>"
+        f"<button type='submit' class='fav-btn{on}'"
+        f" title='{label}' aria-label='{label}'>{star}</button></form>"
     )
 
 
@@ -2088,7 +2384,12 @@ class Handler(BaseHTTPRequestHandler):
                     )
             elif path == "/":
                 tag = (query.get("tag", [""])[0] or "").strip()
-                recipes = list_recipes(conn, q or None, tag or None)
+                favorite_only = (
+                    (query.get("favorite", [""])[0] or "").strip().lower()
+                    in ("1", "true", "yes")
+                )
+                recipes = list_recipes(
+                    conn, q or None, tag or None, favorite=favorite_only)
                 search = (
                     f"<form class='search' method='get' action='/'>"
                     f"<input type='search' name='q' placeholder='Search recipes…'"
@@ -2106,22 +2407,43 @@ class Handler(BaseHTTPRequestHandler):
                     for t in r["tags"]:
                         if t not in all_tags:
                             all_tags.append(t)
-                if all_tags:
-                    links = " ".join(
-                        f"<a href='/?tag={quote(t)}'>{html.escape(t)}</a>"
-                        for t in sorted(all_tags, key=str.lower)
-                    )
-                    search += f"<p>Tags: {links}</p>"
+                links = " ".join(
+                    f"<a href='/?tag={quote(t)}'>{html.escape(t)}</a>"
+                    for t in sorted(all_tags, key=str.lower)
+                )
+                search += (
+                    "<p><a href='/?favorite=1'>"
+                    "<span class='fav'>★</span> Favorites</a>"
+                    + (f" · Tags: {links}" if links else "")
+                    + "</p>"
+                )
                 if tag:
                     search += (
                         f"<p>Showing “{html.escape(tag)}” — "
                         f"<a href='/'>clear filter</a></p>"
                     )
+                if favorite_only:
+                    search += (
+                        "<p>Showing <span class='fav'>★</span> favorites — "
+                        "<a href='/'>clear filter</a></p>"
+                    )
                 deleted = (query.get("deleted", [""])[0] or "").strip()
                 if deleted:
                     search += f"<p>Deleted “{html.escape(deleted)}”.</p>"
+                # Starring from a card returns to this same list view.
+                list_params = []
+                if q:
+                    list_params.append(f"q={quote(q)}")
+                if tag:
+                    list_params.append(f"tag={quote(tag)}")
+                if favorite_only:
+                    list_params.append("favorite=1")
+                list_next = "/" + (
+                    "?" + "&".join(list_params) if list_params else "")
                 cards = "".join(
-                    f"<div class='card'><h2><a href='/recipes/{html.escape(r['slug'])}'>"
+                    f"<div class='card'><h2>"
+                    f"{'<span class=\"fav\">★</span> ' if r.get('favorite') else ''}"
+                    f"<a href='/recipes/{html.escape(r['slug'])}'>"
                     f"{html.escape(r['title'])}</a></h2>"
                     f"<p class='meta'>{html.escape(r['total_time'] or '')}"
                     f" · serves {r['serves']}"
@@ -2134,6 +2456,8 @@ class Handler(BaseHTTPRequestHandler):
                         if r["tags"]
                         else ""
                     )
+                    + " · " + favorite_button_html(
+                        r["slug"], r.get("favorite"), list_next)
                     + f" · <a href='/recipes/{html.escape(r['slug'])}/delete'>Delete</a>"
                     "</p></div>"
                     for r in recipes
@@ -2225,6 +2549,7 @@ class Handler(BaseHTTPRequestHandler):
                             f"Pan {recipe['pan']}" if recipe["pan"] else "",
                             f"Done at {recipe['done_temperature']}" if recipe["done_temperature"] else "",
                             "✓ Tried" if recipe.get("tried") else "",
+                            "★ Favorite" if recipe.get("favorite") else "",
                         ]
                         if v
                     )
@@ -2298,7 +2623,12 @@ class Handler(BaseHTTPRequestHandler):
                         f"{html.escape(recipe['slug'], quote=True)}/tried'>"
                         "<button type='submit' class='theme-toggle'>"
                         f"{'✓ Tried — unmark' if recipe.get('tried') else 'Mark as tried'}"
-                        "</button></form></p>"
+                        "</button></form> · "
+                        + favorite_button_html(
+                            recipe["slug"], recipe.get("favorite"),
+                            f"/recipes/{recipe['slug']}")
+                        + f" {'★ Favorite' if recipe.get('favorite') else 'Favorite'}"
+                        "</p>"
                     )
                     self.send_html(page(recipe["title"], body))
             else:
@@ -2335,6 +2665,38 @@ class Handler(BaseHTTPRequestHandler):
                 return
             self.send_response(303)
             self.send_header("Location", f"/recipes/{slug}")
+            self.end_headers()
+            return
+        if path.startswith("/recipes/") and path.endswith("/favorite"):
+            slug = unquote(path[len("/recipes/"):-len("/favorite")].strip("/"))
+            # The button says where to return to (list or recipe
+            # page); only same-site paths are honoured, so the field
+            # cannot be turned into an open redirect.
+            next_path = f"/recipes/{slug}"
+            try:
+                length = int(self.headers.get("Content-Length", 0))
+            except ValueError:
+                length = 0
+            if 0 < length <= 10_000:
+                raw = self.rfile.read(length).decode("utf-8", "replace")
+                candidate = parse_qs(raw).get("next", [""])[0]
+                if (
+                    candidate.startswith("/")
+                    and not candidate.startswith("//")
+                    and "\\" not in candidate
+                    and all(ord(c) >= 32 for c in candidate)
+                ):
+                    next_path = candidate
+            conn = connect()
+            try:
+                new = toggle_favorite(conn, slug)
+            finally:
+                conn.close()
+            if new is None:
+                self.send_html(page("Not found", "<p>No such recipe.</p>"), 404)
+                return
+            self.send_response(303)
+            self.send_header("Location", next_path)
             self.end_headers()
             return
         # /add and /recipes/<slug>/edit share the form body and validation.

@@ -32,7 +32,9 @@ as fluid ounces, while "8 oz chicken" still reads as weight. The
 and "Show US units" switches them back.
 
 - `/` — recipe list, with a search box (searches title, description
-  and ingredients; also `/?q=beef`)
+  and ingredients; also `/?q=beef`), tag filter links (`/?tag=drink`)
+  and a ★ Favorites filter (`/?favorite=1`); favorites sort first and
+  every card has a one-tap ☆/★ favorite button
 - `/add` — add-recipe form: title, times, serves, oven/pan,
   ingredients (one per line) and steps (one per line). The slug is
   auto-generated from the title unless you enter one. Saving
@@ -92,12 +94,34 @@ page shows every tag in use as a filter link, and `/?tag=drink` shows
 only that tag. Tags appear on list cards and on the recipe page, and
 in the JSON API as a list.
 
+Tags are also auto-detected from the title and ingredients when a
+recipe is saved: a drink gets `drink` plus its base spirits (`gin`,
+`vodka`, `rum`, `tequila`, `whiskey`, `brandy`, `kahlua`…), a sauce
+gets `sauce`, everything else gets `food`. Detection is ordered so
+"meatballs in tomato sauce" stays food, a steak sauce stays sauce,
+and bourbon chicken or rum cake stay food despite the spirits.
+Detected tags merge with tags typed by hand (a hand-typed food /
+drink / sauce category wins over a different detected one), and
+imports prefill the Tags field with the detected tags so you can see
+and change them before saving. Recipes already in the database with
+no tags at all are backfilled the same way on start; recipes that
+already have tags are never retagged.
+
 ## Tried
 
 A recipe you have made gets a ✓ Tried mark: tick "Tried it" on the
 add or edit form, or hit "Mark as tried" on the recipe page (it flips
 back with "✓ Tried — unmark"). Tried recipes show the mark on the
 list and a chip on the recipe page.
+
+## Favorites
+
+Hit the ☆ button on a list card or the recipe page to star a recipe
+(it flips back to ☆ the same way), or tick "★ Favorite" on the add
+or edit form. Favorites sort to the top of the list, show a ★ mark
+on their card and a ★ Favorite chip on the recipe page, and
+`/?favorite=1` (the ★ Favorites link on the list page) shows only
+favorites. The JSON API carries the flag as `favorite`.
 
 ## Deleting recipes
 
