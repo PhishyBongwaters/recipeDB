@@ -41,6 +41,15 @@ and "Show US units" switches them back.
   redirects to the new recipe's page. The same page has an Import
   box: paste a recipe page URL or a YouTube link and it fills the
   form for you to check and save (see Importing below).
+- `/bar` — My bar: your cabinet list. Add one item at a time, or
+  paste a list (one per line; commas also work), and remove items
+  with the × button. The page groups drink recipes as Can make now,
+  Need 1, Need 2 and Need 3+, and lists the missing ingredients on
+  each card. Matching uses a keyword/alias table (gin, limes, sweet
+  vermouth, Kahlúa…) and skips ice, garnish, rim, "for serving" and
+  optional ingredient lines; the "How bar items match ingredients"
+  table shows what each bar item counts as. The list is stored in
+  the database (`bar_items` table).
 - `/import?url=...` — import a recipe from a URL into the add form.
   Runs in the background with a progress indicator (fetch →
   captions/audio → structuring) and an elapsed timer; the form

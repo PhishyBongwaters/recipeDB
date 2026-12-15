@@ -26,6 +26,16 @@ Routes:
                             are backfilled the same way on start.
   GET /add                  add-recipe form (HTML)
   POST /add                 save a new recipe, redirect to its page
+  GET /bar                  My bar (HTML): the cabinet list (add a
+                            single item or paste a list, remove items),
+                            the matching table, and the drink views:
+                            Can make now, Need 1, Need 2, Need 3+.
+                            Matching skips ice, garnish, rim, "for
+                            serving" and optional ingredient lines.
+  POST /bar/add             add one bar item (`item`) and/or a pasted
+                            list (`items`, one per line; commas also
+                            split), redirect to /bar
+  POST /bar/remove          remove a bar item by id, redirect to /bar
   GET /import?url=...       start a background import and show a
                             progress indicator while it fetches the
                             page/video, transcribes audio and
@@ -139,6 +149,14 @@ CREATE TABLE IF NOT EXISTS deleted (
     -- recipe with the same slug clears its row (see insert_recipe).
     slug TEXT PRIMARY KEY,
     deleted_at TEXT DEFAULT (datetime('now'))
+);
+CREATE TABLE IF NOT EXISTS bar_items (
+    -- "My bar": the cook's cabinet list. `name` is shown as typed;
+    -- `norm` is the lowercase, accent-free key used for matching and
+    -- to stop duplicates ("Gin" and "gin" are one item).
+    id INTEGER PRIMARY KEY,
+    name TEXT NOT NULL,
+    norm TEXT NOT NULL UNIQUE
 );
 """
 
@@ -1920,9 +1938,19 @@ def page(title, body):
         "color:inherit;text-align:left;cursor:pointer;"
         "text-decoration:underline dotted}"
         "button.conv:hover{color:var(--link)}"
+        ".bar-items{display:flex;flex-wrap:wrap;gap:.4rem;margin:.5rem 0}"
+        ".bar-item{display:inline-flex;align-items:center;gap:.3rem;"
+        "background:var(--chip-bg);border-radius:20px;"
+        "padding:.15rem .25rem .15rem .6rem;font-size:.9rem}"
+        "button.bar-x{padding:0 .4rem;font-size:.85rem;line-height:1.2;"
+        "background:transparent;color:var(--muted);border:0;border-radius:50%}"
+        "button.bar-x:hover{color:var(--fg)}"
+        "table.bar-map{border-collapse:collapse;width:100%;font-size:.9rem}"
+        "table.bar-map td,table.bar-map th{border-bottom:1px solid var(--border);"
+        "padding:.3rem .4rem;text-align:left;vertical-align:top}"
         "</style>"
         f"</head><body><header><a href='/'>🍲 recipeDB</a>"
-        "<nav><a href='/add'>+ Add recipe</a>"
+        "<nav><a href='/bar'>My bar</a><a href='/add'>+ Add recipe</a>"
         "<button class='theme-toggle' id='theme-toggle' type='button'>"
         "☀️ Light</button></nav></header>"
         f"<h1>{html.escape(title)}</h1>{body}"
@@ -2320,6 +2348,428 @@ def favorite_button_html(slug, is_favorite, next_path):
     )
 
 
+# --- My bar ---
+# The cook's cabinet list plus the drink views: Can make now, Need 1,
+# Need 2, Need 3+. A bar item is a plain name ("gin", "limes",
+# "Aperol"). Every ingredient line of a drink recipe is mapped to a
+# requirement by the table below: "2 oz gin (I used Empress 1908 Gin)"
+# needs the gin requirement, and a bar item "gin" covers it. Lines
+# with alternatives ("lemon or lime juice", "cream or milk") match
+# several requirements, and any one of them covers the line. An
+# ingredient with no table match falls back to a literal phrase match
+# on the ingredient text, so new ingredients work without a code
+# change. Ice, garnish, rim, "for serving" and optional lines are
+# never counted.
+
+BAR_CANONICAL = [
+    # (key, label, ingredient regex, bar-item regex)
+    ("kahlua", "Kahlúa or coffee liqueur",
+     r"\bkahlua\b|\bcoffee liqueur\b",
+     r"\bkahlua\b|\bcoffee liqueur\b"),
+    ("passion fruit liqueur", "passion fruit liqueur",
+     r"\bpassion fruit liqueur\b",
+     r"\bpassion fruit liqueur\b"),
+    ("passion fruit puree", "passion fruit purée",
+     r"\bpassion fruit\b(?!\s+liqueur)",
+     r"\bpassion fruit\b(?!\s*liqueur)"),
+    ("orange bitters", "orange bitters",
+     r"\borange bitters\b",
+     r"\borange bitters\b"),
+    ("orange juice", "orange juice",
+     r"\borange juice\b",
+     r"\boranges?\b(?!\s+(?:bitters|juice|peel|twist|wheel))"
+     r"|\borange juice\b"),
+    ("orange", "orange",
+     r"\borange(?:s)?\b(?!\s+(?:bitters|juice|twist|peel|wheel))",
+     r"\boranges?\b(?!\s+(?:bitters|juice|peel|twist|wheel))"),
+    ("lemon juice", "lemon juice",
+     r"\blemon\b",
+     r"\blemons?\b"),
+    ("lime juice", "lime juice",
+     r"\blimes?\b",
+     r"\blimes?\b"),
+    ("cranberry juice", "cranberry juice",
+     r"\bcranberry juice\b",
+     r"\bcranberry juice\b|\bcranberries\b"
+     r"|\bcranberry\b(?!\s+(?:ginger|seltzer))"),
+    ("pineapple juice", "pineapple juice",
+     r"\bpineapple\b",
+     r"\bpineapple\b"),
+    ("cranberry ginger ale", "cranberry ginger ale",
+     r"\bcranberry ginger ale\b|\bcranberry seltzer\b",
+     r"\bcranberry ginger ale\b|\bginger ale\b|\bcranberry seltzer\b"
+     r"|\bseltzer\b|\bsparkling water\b|\bprosecco\b|\bchampagne\b"),
+    ("prosecco", "prosecco",
+     r"\bprosecco\b",
+     r"\bprosecco\b|\bchampagne\b|\bsparkling wine\b|\bcava\b"),
+    ("club soda", "club soda",
+     r"\bclub soda\b|\bsoda water\b",
+     r"\bclub soda\b|\bsoda water\b"),
+    ("tonic water", "tonic water",
+     r"\btonic\b",
+     r"\btonic\b"),
+    ("cola", "cola",
+     r"\bcola\b",
+     r"\bcola\b|\bcoke\b|\bcoca[- ]?cola\b"),
+    ("water", "water",
+     r"\bhot water\b|(?<!sparkling )(?<!soda )\bwater\b",
+     r"(?<!sparkling )(?<!soda )\bwater\b"),
+    ("espresso", "espresso or cold brew",
+     r"\bespresso\b|\bcold brew\b|\bcoffee concentrate\b",
+     r"\bespresso\b|\bcold brew\b|\bcoffee\b(?!\s+liqueur)"),
+    ("honey-ginger syrup", "honey-ginger syrup",
+     r"\bhoney[- ]ginger syrup\b",
+     r"\bhoney[- ]ginger\b|\bginger syrup\b"),
+    ("honey syrup", "honey syrup",
+     r"\bhoney syrup\b",
+     r"\bhoney syrup\b|\bhoney\b(?![- ]*ginger)(?!\s+syrup)"),
+    ("simple syrup", "simple syrup",
+     r"\bsimple syrup\b",
+     r"\bsimple syrup\b|\bsugar syrup\b"),
+    ("honey", "honey",
+     r"\bhoney\b(?![- ]*ginger)(?!\s+syrup)",
+     r"\bhoney\b(?![- ]*ginger)(?!\s+syrup)"),
+    ("agave syrup", "agave syrup",
+     r"\bagave\b",
+     r"\bagave\b"),
+    ("raspberry syrup", "raspberry syrup",
+     r"\braspberry syrup\b",
+     r"\braspberry syrup\b|\bcreme de framboise\b"),
+    ("egg white", "egg white",
+     r"\begg whites?\b",
+     r"\begg whites?\b"),
+    ("eggs", "eggs",
+     r"\beggs?\b(?!\s+white)",
+     r"\beggs?\b(?!\s+white)"),
+    ("ice cream", "ice cream",
+     r"\bice cream\b",
+     r"\bice cream\b"),
+    ("milk", "milk",
+     r"\bmilk\b(?!\s+ice)",
+     r"\bmilk\b"),
+    ("cream", "cream",
+     r"(?<!ice )(?<!irish )\bcream\b",
+     r"(?<!ice )(?<!irish )\bcream\b"),
+    ("butter", "butter",
+     r"\bbutter\b",
+     r"\bbutter\b"),
+    ("brown sugar", "brown sugar",
+     r"\bbrown sugar\b",
+     r"\bbrown sugar\b"),
+    ("sugar", "sugar",
+     r"(?<!brown )\bsugar\b",
+     r"(?<!brown )\bsugar\b"),
+    ("vanilla", "vanilla",
+     r"\bvanilla\b(?!\s+vodka)",
+     r"\bvanilla\b(?!\s+vodka)"),
+    ("cinnamon", "cinnamon",
+     r"\bcinnamon\b",
+     r"\bcinnamon\b"),
+    ("cloves", "cloves",
+     r"\bcloves?\b",
+     r"\bcloves?\b"),
+    ("nutmeg", "nutmeg",
+     r"\bnutmeg\b",
+     r"\bnutmeg\b"),
+    ("allspice", "allspice",
+     r"\ballspice\b",
+     r"\ballspice\b"),
+    ("star anise", "star anise",
+     r"\bstar anise\b",
+     r"\bstar anise\b"),
+    ("salt", "salt",
+     r"\bsalt\b",
+     r"\bsalt\b"),
+    ("red wine", "red wine",
+     r"\bwine\b(?! vinegar)",
+     r"\bwine\b|\bred wine\b"),
+    ("brandy", "brandy",
+     r"\b(?:brandy|cognac)\b",
+     r"\b(?:brandy|cognac)\b"),
+    ("gin", "gin",
+     r"\bgin\b",
+     r"\bgin\b"),
+    ("vodka", "vodka",
+     r"\bvodka\b",
+     r"\bvodka\b"),
+    ("rum", "rum",
+     r"\brum\b",
+     r"\brum\b"),
+    ("tequila", "tequila",
+     r"\btequila\b",
+     r"\btequila\b"),
+    ("mezcal", "mezcal",
+     r"\bmezcal\b",
+     r"\bmezcal\b"),
+    ("bourbon", "bourbon",
+     r"\bbourbon\b",
+     r"\bbourbon\b|\bwhiskey\b|\bwhisky\b"),
+    ("rye", "rye whiskey",
+     r"\brye\b",
+     r"\brye\b|\bwhiskey\b|\bwhisky\b"),
+    ("scotch", "scotch",
+     r"\bscotch\b",
+     r"\bscotch\b|\bwhiskey\b|\bwhisky\b"),
+    ("aperol", "Aperol",
+     r"\baperol\b",
+     r"\baperol\b"),
+    ("campari", "Campari",
+     r"\bcampari\b",
+     r"\bcampari\b"),
+    ("vermouth", "vermouth",
+     r"\bvermouth\b",
+     r"(?<!dry )\bvermouth\b"),
+    ("maraschino", "maraschino liqueur",
+     r"\bmaraschino\b",
+     r"\bmaraschino\b"),
+    ("creme de violette", "crème de violette",
+     r"\bviolette\b",
+     r"\bviolette\b"),
+    ("creme de mure", "crème de mûre",
+     r"\bcreme de mure\b|\bblackberry liqueur\b",
+     r"\bmure\b|\bblackberry liqueur\b"),
+    ("chartreuse", "Chartreuse",
+     r"\bchartreuse\b",
+     r"\bchartreuse\b"),
+    ("cointreau", "Cointreau",
+     r"\bcointreau\b",
+     r"\bcointreau\b|\btriple sec\b"),
+    ("triple sec", "triple sec",
+     r"\btriple sec\b",
+     r"\btriple sec\b|\bcointreau\b"),
+    ("chambord", "Chambord",
+     r"\bchambord\b",
+     r"\bchambord\b"),
+    ("baileys", "Baileys or Irish cream",
+     r"\bbaileys\b|\birish cream\b",
+     r"\bbaileys\b|\birish cream\b"),
+    ("amaro", "amaro",
+     r"\bamaro\b|\bnonino\b",
+     r"\bamaro\b|\bnonino\b"),
+    ("lillet", "Lillet",
+     r"\blillet\b",
+     r"\blillet\b"),
+    ("absinthe", "absinthe",
+     r"\babsinthe\b",
+     r"\babsinthe\b"),
+    ("peychaud", "Peychaud's bitters",
+     r"\bpeychaud'?s?\b",
+     r"\bpeychaud"),
+]
+
+BAR_CANONICAL_RX = [
+    (key, label, re.compile(ing_rx), re.compile(bar_rx))
+    for key, label, ing_rx, bar_rx in BAR_CANONICAL
+]
+
+_BAR_SKIP_LINE = re.compile(
+    r"^\s*ice\b|\bgarnish\b|\bfor the rim\b|\bfor serving\b"
+    r"|\bto serve\b|\boptional\b"
+)
+
+
+def bar_norm(text):
+    """Lowercase, accent-free key for a bar item name."""
+    t = _norm_text(text or "")
+    t = re.sub(r"[^a-z0-9' ]+", " ", t)
+    return re.sub(r"\s+", " ", t).strip(" '")
+
+
+def list_bar_items(conn):
+    rows = conn.execute(
+        "SELECT id, name, norm FROM bar_items ORDER BY name COLLATE NOCASE"
+    ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def add_bar_item(conn, name):
+    clean = re.sub(r"\s+", " ", name or "").strip()
+    norm = bar_norm(clean)
+    if not clean or not norm or len(clean) > 80:
+        return False
+    cur = conn.execute(
+        "INSERT OR IGNORE INTO bar_items (name, norm) VALUES (?, ?)",
+        (clean, norm),
+    )
+    conn.commit()
+    return cur.rowcount > 0
+
+
+def add_bar_items(conn, text):
+    """Add every item in a pasted list: one per line, commas split too."""
+    added = 0
+    for line in (text or "").splitlines():
+        for piece in line.split(","):
+            name = _clean_list_line(piece)
+            if name and add_bar_item(conn, name):
+                added += 1
+    return added
+
+
+def delete_bar_item(conn, item_id):
+    try:
+        item_id = int(item_id)
+    except (TypeError, ValueError):
+        return False
+    cur = conn.execute("DELETE FROM bar_items WHERE id = ?", (item_id,))
+    conn.commit()
+    return cur.rowcount > 0
+
+
+def bar_line_requirements(text):
+    """Map one ingredient line to a requirement, or None if skipped.
+
+    Returns (label, keys, fallback). `keys` are BAR_CANONICAL keys
+    (more than one when the line gives alternatives like "lemon or
+    lime juice"); empty for an ingredient with no table match, where
+    `fallback` is the normalized phrase for a literal match.
+    """
+    low = _norm_text(text or "")
+    if _BAR_SKIP_LINE.search(low):
+        return None
+    keys, labels = [], []
+    for key, label, ing_rx, _bar_rx in BAR_CANONICAL_RX:
+        if key not in keys and ing_rx.search(low):
+            keys.append(key)
+            labels.append(label)
+    if keys:
+        return " or ".join(labels), keys, None
+    m = parse_measure(text)
+    rest = m["rest"] if m else text
+    rest = re.sub(r"\([^)]*\)", "", rest or "")
+    rest = re.sub(r"\s+", " ", rest).strip(" ,.-")
+    if not rest:
+        return None
+    return rest, [], bar_norm(rest)
+
+
+def bar_drink_views(conn):
+    """Sort drink recipes into make-now / need-1 / need-2 / need-3+.
+
+    Returns (items, views). A view entry is {"slug", "title",
+    "missing": [labels of ingredients not on the bar]}.
+    """
+    items = list_bar_items(conn)
+    norms = [it["norm"] for it in items]
+    covered = {
+        key
+        for key, _label, _ing_rx, bar_rx in BAR_CANONICAL_RX
+        if any(bar_rx.search(n) for n in norms)
+    }
+    views = {"make_now": [], "need_1": [], "need_2": [], "need_3": []}
+    for row in list_recipes(conn, tag="drink"):
+        recipe = get_recipe(conn, row["slug"])
+        missing, seen = [], set()
+        for ing in recipe["ingredients"]:
+            req = bar_line_requirements(ing["text"])
+            if req is None:
+                continue
+            label, keys, fallback = req
+            if keys:
+                ident = ("keys", tuple(keys))
+                matched = any(k in covered for k in keys)
+            else:
+                ident = ("text", fallback)
+                matched = any(
+                    re.search(r"(?<!\w)" + re.escape(n) + r"(?!\w)", fallback)
+                    for n in norms
+                )
+            if not matched and ident not in seen:
+                seen.add(ident)
+                missing.append(label)
+        entry = {"slug": recipe["slug"], "title": recipe["title"],
+                 "missing": missing}
+        n = len(missing)
+        if n == 0:
+            views["make_now"].append(entry)
+        elif n == 1:
+            views["need_1"].append(entry)
+        elif n == 2:
+            views["need_2"].append(entry)
+        else:
+            views["need_3"].append(entry)
+    return items, views
+
+
+def bar_page_html(items, views):
+    parts = [
+        "<h2>Add an item</h2>"
+        "<form class='search' method='post' action='/bar/add'>"
+        "<input type='text' name='item' maxlength='80'"
+        " placeholder='e.g. gin, Aperol, limes'>"
+        "<button type='submit'>Add</button></form>",
+        "<h2>Add a list</h2>"
+        "<form method='post' action='/bar/add'>"
+        "<label for='bar-items-text'>One item per line (commas also work)</label>"
+        "<textarea id='bar-items-text' name='items'"
+        " placeholder='gin&#10;vodka&#10;...'></textarea>"
+        "<p><button type='submit'>Add list</button></p></form>",
+    ]
+    if items:
+        chips = "".join(
+            "<span class='bar-item'>" + html.escape(it["name"])
+            + "<form method='post' style='display:inline' action='/bar/remove'>"
+            + f"<input type='hidden' name='id' value='{it['id']}'>"
+            + "<button type='submit' class='bar-x' title='Remove'"
+            + " aria-label='Remove "
+            + html.escape(it["name"], quote=True) + "'>×</button></form></span>"
+            for it in items
+        )
+        rows = []
+        for it in items:
+            labels = []
+            for _key, label, _ing_rx, bar_rx in BAR_CANONICAL_RX:
+                if bar_rx.search(it["norm"]) and label not in labels:
+                    labels.append(label)
+            used = (
+                ", ".join(labels) if labels
+                else f"ingredient lines that mention “{it['name']}”"
+            )
+            rows.append(
+                f"<tr><td>{html.escape(it['name'])}</td>"
+                f"<td>{html.escape(used)}</td></tr>"
+            )
+        parts.append(
+            f"<h2>My bar ({len(items)})</h2>"
+            f"<div class='bar-items'>{chips}</div>"
+            "<details><summary>How bar items match ingredients</summary>"
+            "<p class='meta'>Matching uses keywords and aliases, and skips"
+            " ice, garnish, rim, “for serving” and optional lines. If a"
+            " match looks wrong, rename the item (for example “limes” or"
+            " “sweet vermouth”).</p>"
+            "<table class='bar-map'><tr><th>Bar item</th>"
+            "<th>Counts as</th></tr>" + "".join(rows) + "</table></details>"
+        )
+    else:
+        parts.append(
+            "<p class='meta'>Your bar is empty. Add items above — single"
+            " items or a whole list — to see which drinks you can make now.</p>"
+        )
+    for key, heading in (
+        ("make_now", "Can make now"),
+        ("need_1", "Need 1"),
+        ("need_2", "Need 2"),
+        ("need_3", "Need 3+"),
+    ):
+        entries = views[key]
+        cards = "".join(
+            f"<div class='card'><h2><a href='/recipes/{html.escape(e['slug'])}'>"
+            f"{html.escape(e['title'])}</a></h2>"
+            + (
+                f"<p class='meta'>Missing: "
+                f"{html.escape(', '.join(e['missing']))}</p>"
+                if e["missing"] else ""
+            )
+            + "</div>"
+            for e in entries
+        )
+        parts.append(
+            f"<h2>{heading} ({len(entries)})</h2>"
+            + (cards if cards else "<p class='meta'>No drinks here.</p>")
+        )
+    return "".join(parts)
+
+
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):  # keep stdout clean
         pass
@@ -2350,6 +2800,9 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_json({"status": "ok"})
             elif path == "/add":
                 self.send_html(page("Add recipe", import_box_html() + add_form()))
+            elif path == "/bar":
+                items, views = bar_drink_views(conn)
+                self.send_html(page("My bar", bar_page_html(items, views)))
             elif path.startswith("/import/status/"):
                 job_id = path[len("/import/status/"):]
                 with IMPORT_JOBS_LOCK:
@@ -2639,6 +3092,30 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         parsed = urlparse(self.path)
         path = parsed.path.rstrip("/") or "/"
+        if path in ("/bar/add", "/bar/remove"):
+            try:
+                length = int(self.headers.get("Content-Length", 0))
+            except ValueError:
+                length = 0
+            fields = {}
+            if 0 < length <= 50_000:
+                raw = self.rfile.read(length).decode("utf-8", "replace")
+                fields = {k: v[0] for k, v in parse_qs(raw).items()}
+            conn = connect()
+            try:
+                if path == "/bar/add":
+                    if fields.get("items", "").strip():
+                        add_bar_items(conn, fields["items"])
+                    if fields.get("item", "").strip():
+                        add_bar_item(conn, fields["item"])
+                else:
+                    delete_bar_item(conn, fields.get("id", ""))
+            finally:
+                conn.close()
+            self.send_response(303)
+            self.send_header("Location", "/bar")
+            self.end_headers()
+            return
         if path.startswith("/recipes/") and path.endswith("/delete"):
             slug = unquote(path[len("/recipes/"):-len("/delete")].strip("/"))
             conn = connect()
