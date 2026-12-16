@@ -2380,14 +2380,14 @@ BAR_CANONICAL = [
      r"\boranges?\b(?!\s+(?:bitters|juice|peel|twist|wheel))"
      r"|\borange juice\b"),
     ("orange", "orange",
-     r"\borange(?:s)?\b(?!\s+(?:bitters|juice|twist|peel|wheel))",
-     r"\boranges?\b(?!\s+(?:bitters|juice|peel|twist|wheel))"),
+     r"\borange(?:s)?\b(?!\s+(?:bitters|juice|twist|peel|wheel|vodka|liqueur))",
+     r"\boranges?\b(?!\s+(?:bitters|juice|peel|twist|wheel|vodka|liqueur))"),
     ("lemon juice", "lemon juice",
-     r"\blemon\b",
-     r"\blemons?\b"),
+     r"\blemons?\b(?!\s+(?:vodka|gin|rum|tequila|liqueur))",
+     r"\blemons?\b(?!\s+(?:vodka|gin|rum|tequila|liqueur))"),
     ("lime juice", "lime juice",
-     r"\blimes?\b",
-     r"\blimes?\b"),
+     r"\blimes?\b(?!\s+(?:vodka|gin|rum|tequila|liqueur))",
+     r"\blimes?\b(?!\s+(?:vodka|gin|rum|tequila|liqueur))"),
     ("cranberry juice", "cranberry juice",
      r"\bcranberry juice\b",
      r"\bcranberry juice\b|\bcranberries\b"
@@ -2412,8 +2412,9 @@ BAR_CANONICAL = [
      r"\bcola\b",
      r"\bcola\b|\bcoke\b|\bcoca[- ]?cola\b"),
     ("water", "water",
-     r"\bhot water\b|(?<!sparkling )(?<!soda )\bwater\b",
-     r"(?<!sparkling )(?<!soda )\bwater\b"),
+     r"\bhot water\b|(?<!sparkling )(?<!soda )(?<!tonic )(?<!coconut )"
+     r"\bwater\b",
+     r"(?<!sparkling )(?<!soda )(?<!tonic )(?<!coconut )\bwater\b"),
     ("espresso", "espresso or cold brew",
      r"\bespresso\b|\bcold brew\b|\bcoffee concentrate\b",
      r"\bespresso\b|\bcold brew\b|\bcoffee\b(?!\s+liqueur)"),
@@ -2447,9 +2448,12 @@ BAR_CANONICAL = [
     ("milk", "milk",
      r"\bmilk\b(?!\s+ice)",
      r"\bmilk\b"),
+    ("coconut cream", "coconut cream",
+     r"\bcoconut cream\b|\bcream of coconut\b",
+     r"\bcoconut cream\b|\bcream of coconut\b"),
     ("cream", "cream",
-     r"(?<!ice )(?<!irish )\bcream\b",
-     r"(?<!ice )(?<!irish )\bcream\b"),
+     r"(?<!ice )(?<!irish )(?<!coconut )\bcream\b(?!\s+of coconut)",
+     r"(?<!ice )(?<!irish )(?<!coconut )\bcream\b(?!\s+of coconut)"),
     ("butter", "butter",
      r"\bbutter\b",
      r"\bbutter\b"),
@@ -2501,24 +2505,47 @@ BAR_CANONICAL = [
     ("mezcal", "mezcal",
      r"\bmezcal\b",
      r"\bmezcal\b"),
+    # Whiskey styles are distinct: a generic "whiskey" on the bar does
+    # not cover a bourbon/rye/scotch line, and vice versa. A bar item
+    # naming several styles ("Whiskey (Irish, Canadian, single malt)")
+    # covers each style it names.
     ("bourbon", "bourbon",
      r"\bbourbon\b",
-     r"\bbourbon\b|\bwhiskey\b|\bwhisky\b"),
+     r"\bbourbon\b"),
     ("rye", "rye whiskey",
      r"\brye\b",
-     r"\brye\b|\bwhiskey\b|\bwhisky\b"),
+     r"\brye\b"),
     ("scotch", "scotch",
-     r"\bscotch\b",
-     r"\bscotch\b|\bwhiskey\b|\bwhisky\b"),
+     r"\bscotch\b|\bsingle malt\b",
+     r"\bscotch\b|\bsingle malt\b"),
+    ("irish whiskey", "Irish whiskey",
+     r"\birish whiskey\b|\birish whisky\b",
+     r"\birish\b(?!\s+cream)"),
+    ("canadian whiskey", "Canadian whiskey",
+     r"\bcanadian whiskey\b|\bcanadian whisky\b",
+     r"\bcanadian\b"),
+    ("whiskey", "whiskey",
+     r"\bwhiskey\b|\bwhisky\b",
+     r"\bwhiskey\b|\bwhisky\b"),
     ("aperol", "Aperol",
      r"\baperol\b",
      r"\baperol\b"),
     ("campari", "Campari",
      r"\bcampari\b",
      r"\bcampari\b"),
+    # Sweet and dry vermouth are distinct, and an unspecified bar
+    # "vermouth" counts as neither — name the bottle ("dry
+    # vermouth") or it only covers an unspecified line. Any
+    # vermouth covers an unspecified line.
+    ("sweet vermouth", "sweet vermouth",
+     r"\b(?:sweet|semi-sweet|rosso|red) vermouth\b",
+     r"\b(?:sweet|semi-sweet|rosso|red) vermouth\b"),
+    ("dry vermouth", "dry vermouth",
+     r"\bdry vermouth\b",
+     r"\bdry vermouth\b"),
     ("vermouth", "vermouth",
      r"\bvermouth\b",
-     r"(?<!dry )\bvermouth\b"),
+     r"\bvermouth\b"),
     ("maraschino", "maraschino liqueur",
      r"\bmaraschino\b",
      r"\bmaraschino\b"),
@@ -2555,7 +2582,42 @@ BAR_CANONICAL = [
     ("peychaud", "Peychaud's bitters",
      r"\bpeychaud'?s?\b",
      r"\bpeychaud"),
+    ("angostura bitters", "Angostura bitters",
+     r"\bangostura\b",
+     r"\bangostura\b"),
+    ("bitters", "bitters",
+     r"\bbitters\b",
+     r"\bbitters\b"),
+    ("grenadine", "grenadine",
+     r"\bgrenadine\b",
+     r"\bgrenadine\b"),
+    ("southern comfort", "Southern Comfort",
+     r"\bsouthern comfort\b",
+     r"\bsouthern comfort\b"),
+    ("goldschlager", "Goldschläger",
+     r"\bgoldschlager\b",
+     r"\bgoldschlager\b"),
+    ("marsala", "Marsala",
+     r"\bmarsala\b",
+     r"\bmarsala\b"),
+    ("menthe", "crème de menthe",
+     r"\bmenthe\b",
+     r"\bmenthe\b"),
 ]
+
+# When a line matches both a specific requirement and the generic
+# one it belongs to ("rye whiskey", "sweet vermouth", "tonic water",
+# "orange bitters"), only the specific one counts — otherwise the
+# generic key would make the line an either/or it is not.
+_BAR_SUPPRESSES = {
+    "whiskey": {"bourbon", "rye", "scotch", "irish whiskey",
+                "canadian whiskey"},
+    "vermouth": {"sweet vermouth", "dry vermouth"},
+    "water": {"tonic water", "club soda"},
+    "bitters": {"orange bitters", "peychaud", "angostura bitters"},
+    "cream": {"coconut cream"},
+    "red wine": {"marsala"},
+}
 
 BAR_CANONICAL_RX = [
     (key, label, re.compile(ing_rx), re.compile(bar_rx))
@@ -2632,13 +2694,18 @@ def bar_line_requirements(text):
         if key not in keys and ing_rx.search(low):
             keys.append(key)
             labels.append(label)
-    if keys:
-        return " or ".join(labels), keys, None
+    kept = [
+        (key, label) for key, label in zip(keys, labels)
+        if not (_BAR_SUPPRESSES.get(key, set()) & set(keys))
+    ]
+    if kept:
+        return (" or ".join(label for _key, label in kept),
+                [key for key, _label in kept], None)
     m = parse_measure(text)
     rest = m["rest"] if m else text
     rest = re.sub(r"\([^)]*\)", "", rest or "")
     rest = re.sub(r"\s+", " ", rest).strip(" ,.-")
-    if not rest:
+    if not rest or not bar_norm(rest):
         return None
     return rest, [], bar_norm(rest)
 
@@ -2670,8 +2737,14 @@ def bar_drink_views(conn):
                 matched = any(k in covered for k in keys)
             else:
                 ident = ("text", fallback)
+                # Containment either way, so a qualified bar item
+                # ("red grenadine") covers the plain ingredient
+                # ("grenadine") and a plain item covers a qualified
+                # ingredient line.
                 matched = any(
                     re.search(r"(?<!\w)" + re.escape(n) + r"(?!\w)", fallback)
+                    or re.search(
+                        r"(?<!\w)" + re.escape(fallback) + r"(?!\w)", n)
                     for n in norms
                 )
             if not matched and ident not in seen:

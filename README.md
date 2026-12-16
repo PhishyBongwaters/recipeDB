@@ -48,8 +48,11 @@ and "Show US units" switches them back.
   each card. Matching uses a keyword/alias table (gin, limes, sweet
   vermouth, Kahlúa…) and skips ice, garnish, rim, "for serving" and
   optional ingredient lines; the "How bar items match ingredients"
-  table shows what each bar item counts as. The list is stored in
-  the database (`bar_items` table).
+  table shows what each bar item counts as. Styles stay distinct —
+  generic whiskey does not cover bourbon, rye or scotch, sweet and
+  dry vermouth do not cover each other (an unspecified "vermouth"
+  counts as neither — name the bottle), and tonic water is not
+  water. The list is stored in the database (`bar_items` table).
 - `/import?url=...` — import a recipe from a URL into the add form.
   Runs in the background with a progress indicator (fetch →
   captions/audio → structuring) and an elapsed timer; the form
